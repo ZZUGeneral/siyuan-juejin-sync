@@ -1449,3 +1449,26 @@ UI 必须显示 `credential.source` 对应的标记，**逐字使用 A7 裁定�
 | **A6** | 标签选择 UI | **搜索框 + 已选 chips**（本地过滤），不做 700+ 全量下拉 | `settingsPanel.ts` 内实现；标签全量缓存于 `juejinMeta`，支持按名/拼音首字母前缀过滤 |
 | **A7** | 凭证存储形态的 UI 措辞 | **禁止模糊说法**。必须二选一，逐字使用：<br>• `credential.source === "vault"` → **「已存入思源密钥库」**<br>• `credential.source === "plugin-storage"` → **「以明文保存在本地数据目录」** | ❌ 禁止出现"已加密""安全存储""加密保护"等字样（除非确实来自密钥库）；禁止自造加密（Base64/XOR 冒充加密）。i18n key 见 §8.5 `settings.storage.*` |
 
+---
+
+## 12. 代码审查修复对齐（v1.3，2026-11-28）
+
+> 本节记录一轮完整代码审查后的修复与口径对齐。**代码已按下述结论实现并被测试钉死**；凡正文旧表述与本节冲突，以本节为准。所有修复均在离线测试套件中验证（`tsc --noEmit` 通过，487 用例全绿）。
+
+| # | 事项 | 结论（已实现） | 落地位置 |
+| --- | --- | --- | --- |
+| **F1** | 摘要越界 UI 口径（A1 与旧 PRD FR-06b / UI 规格冲突） | **统一为「警示不阻断」**：`validate()` 只对标题/分类/标签设门禁；摘要越界把规则行转警示色（`sync.dialog.briefAdjust`），主按钮保持可用，提交前由 `fitBrief` 自动按码点收敛。PRD FR-06b②⑤、UI 规格、mockup 已同步修订 | `src/ui/syncDialog.ts` `validate()`/`refresh()`；`src/core/syncEngine.ts` `fitBrief`；`tests/syncdialog-ui.test.ts`「摘要越界 · 警示但永不阻断」 |
+| **F2** | FR-28 导入文档正向同步 | `status==="imported"` 的文档正向同步**视为新文章**：忽略残留 `draft-id`/`article-id`，走 `createDraft`，并在写回时清除 `source-article-id`（使下一次同步走 update，满足 FR-10）。导入写回显式清空所有正向绑定键，杜绝覆盖导入污染旧草稿 | `src/core/syncEngine.ts` `isImported`；`src/core/importer.ts` `import()` 写回；`tests/syncEngine.test.ts`「FR-28」 |
+| **F3** | Markdown 管线代码区保护（S1/S2/S3） | S1 剥 IAL、S2 不支持块、S3 块引用降级**全部**经 `transformOutsideCode`：围栏整段 verbatim、行内代码保留，仅改写代码区之外。S4 扫描副本仍先剔代码区。`extractTitle` 先剔围栏，避免把围栏内 `# 注释` 误认标题 | `src/core/markdown.ts` `transformOutsideCode`/`stripFencedBlocks`；`tests/reviewFixes.test.ts` |
+| **F4** | 图片 URL 替换误伤外链 | 替换改用 `replaceUrlToken`（转义 token + 边界 lookahead `(?=[)\s"'<>]|$)` + 函数式 replacer 防 `$` 注入），按 token 长度降序替换；不再用裸 `split/join` 子串替换。`IMAGE_PATTERN` 支持平衡括号；`classifyImageTarget` 把 `//` 协议相对与任意非 http scheme 判为 remote | `src/core/markdown.ts`、`src/core/images.ts`、`src/core/importer.ts`；`tests/reviewFixes.test.ts` |
+| **F5** | CRC32 字节序（与 §1.4 旧表述「小端」字面不符） | **主路径大端**（`crc32Hex("123456789")=="cbf43926"`，IEEE 标准校验值），仅在 PUT 返回 `4007 MismatchChecksum` 时**自愈**改用小端重传同一 URL（恰 1 次）；非 checksum 错误不重试。触发条件本身仍是推断，须真实联调确认 | `src/api/juejinSign.ts`、`src/api/juejin.ts` `uploadImage`；`tests/crc32SelfHeal.test.ts` |
+| **F6** | 标签拉取翻页（与 §1.3 旧表述「全量翻页 ≤10 页」不符） | 实测（2026-11-26）服务端**忽略 cursor**，故 `fetchTags` 单次 `limit:10` 取热门页即可，不做无效翻页；标签搜索走上游 `searchTags`，本地缓存只是热门页。A6 的「拼音首字母本地过滤」调整为「子串本地过滤 + 上游搜索」 | `src/api/juejin.ts` `fetchTags`；`tests/tagList.test.ts` |
+| **F7** | 凭证探测态数 | `probeCredential()` 实为**四态**：`valid` / `expired` / `unreachable` / `not-configured`（未配置时不发请求，`errNo`/`errMsg` 为 undefined）。UI 仍不判 `code`，按态呈现 | `src/api/juejin.ts`、`src/types.ts` `CredentialState`；`tests/probe.test.ts` |
+| **F8** | ImageX Apply/Commit 方法（§1.4④ 旧写 POST） | 实测可用的是 **GET**（`imagex.bytedanceapi.com/?Action=…`），代码保持 GET；签名标签 `HMAC-SHA256`（火山引擎惯例，非标准 AWS `AWS4-HMAC-SHA256`）。**离线无法证伪，须真实联调** | `src/api/juejin.ts` `imagexSigned`；`tests/sign.test.ts` |
+| **F9** | `showInDocMenu` 语义 | 一个开关管**三入口**（编辑器标题菜单 / 命令面板 / Dock），i18n 标签已明示「菜单 / 命令 / Dock」。命令面板入口在 `onload` 读取，切换后需重载插件生效（设置页已加提示）。反向导入入口另受 `enableReverseImport` 门控（默认 false 时不泄露） | `src/index.ts`、`src/ui/dockPanel.ts`、`src/ui/settingsPanel.ts` |
+| **F10** | 凭证写读不对称（§8.8） | `getCredential` vault 优先；`setCredential` 恒写 `plugin-storage`（vault 由用户自建、插件只读）。UI 按 A7 对「当前生效来源」与「插件写入位置」分别如实措辞，不谎称加密 | `src/core/settings.ts`；`src/ui/settingsPanel.ts` |
+| **F11** | 裸 HTTP 401/403 错误映射（D4） | 裸 401 → `AUTH_EXPIRED`（HTTP 语义明确）；裸 403 仅当 body 含登录信号才 `AUTH_EXPIRED`，否则 `UNKNOWN` 原样透出（避免 WAF/签名失败误判会话过期）；429/风控信号 → `RISK_CONTROL` | `src/core/errors.ts` `mapProxyError`；`tests/errors.test.ts` |
+| **F12** | 其余健壮性修复 | 重试图片加 busy 守卫并刷新 `sync-time`/保留 degradations；覆盖导入失败显式告警 `import.warn.overwriteFallback`；重复导入支持「另存为新文档」；探测连接 5s 超时；ImageX 五步共用同一 uuid；commit 仅 `201007` 重试；代理请求串行化（结束→开始整间隔）；logger 深度掩码对象内凭证；`assetUrl` 逐段 `encodeURIComponent`；`lastError`/路径截断按码点；`ProxyError` 携带 `elapsedMs` | 见各 `src` 文件与 `tests/reviewFixes.test.ts`、`tests/syncEngine.test.ts`、`tests/importer.test.ts` |
+
+**仍未验证（不可声明已验证可用）**：ImageX 五步签名/上传、draftBody 字段名与 `edit_type:10`、`update` 用 `id` 还是 `draft_id` 这三处推断契约，离线绿测试无法证伪。**交付硬门禁**：一次带真实凭证的单篇同步（含 1 张本地图片）五步全绿。详见 `docs/TEST-REPORT.md`。
+

@@ -214,10 +214,10 @@
 }
 
 /**
- * Standing rule / out-of-range reason for the excerpt — one slot, two states.
+ * Standing rule / out-of-range warning for the excerpt — one slot, two states.
  *
  * It is a single node on purpose: a separate error row would shift everything below it and the
- * user would read the same 50–100 rule twice.
+ * user would read the same 50–100 rule twice. Out of range is a warning (A1), never a gate.
  */
 .jjs-field__rule {
     font-size: 12px;
@@ -230,6 +230,12 @@
 
 .jjs-field__rule--error {
     color: var(--b3-card-error-color);
+    opacity: 1;
+    font-weight: 500;
+}
+
+.jjs-field__rule--warn {
+    color: var(--b3-card-warning-color);
     opacity: 1;
     font-weight: 500;
 }
@@ -701,6 +707,21 @@
     font-size: 12px;
     padding-left: 18px;
     margin: 0;
+}
+
+/* A5: the self-check row shows name / url / reachable / determinism / observed. The URL is a real
+ * column (not only a hover title) but may ellipsize so a long endpoint never blows out the row. */
+.jjs-probe-row {
+    flex-wrap: wrap;
+    align-items: baseline;
+}
+
+.jjs-probe-url {
+    max-width: 320px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    opacity: 0.8;
 }
 
 /* ---------- dock ---------- */

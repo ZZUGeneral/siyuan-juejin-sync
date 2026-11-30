@@ -10,17 +10,18 @@
  *
  * Everything the user can override before a request leaves the machine lives in ZONE 3: title,
  * excerpt, category, tags. The excerpt rule has a *single* slot (`.jjs-field__rule`) that flips
- * from "the rule" to "out of range" in place, so nothing jumps and the rule is never stated twice.
+ * from "the rule" to an out-of-range *warning* in place, so nothing jumps and the rule is never
+ * stated twice. Per ARCH §11 A1 the excerpt never blocks submission: an out-of-range value is
+ * warned about, then trimmed/padded to 50–100 code points at submit time (`fitBrief`).
  *
  * Two hard rules encoded below:
- *  - the confirm button is disabled while any field is invalid, so an illegal payload can
- *    never be submitted from the UI — and the footer gate then says *why* right next to it;
+ *  - the confirm button is disabled while a *required* field is invalid (title / category / tags),
+ *    so an illegal payload can never be submitted from the UI — and the footer gate then says
+ *    *why* right next to it;
  *  - `publishMode === "publish"` always triggers a second, explicit confirmation (FR-13).
  */
 import { Dialog, confirm as confirmDialog } from "siyuan";
 import {
-    BRIEF_MAX,
-    BRIEF_MIN,
     type JuejinApi,
     type JuejinMetaCache,
     type SyncAction,
@@ -107,6 +108,7 @@ interface DraftMeta {
 interface TagFieldView {
     root: HTMLElement;
     syncStale: () => void;
+    dispose: () => void;
 }
 
 export class SyncDialog {
@@ -119,6 +121,12 @@ export class SyncDialog {
 
     private t(key: string, params?: Record<string, string | number>): string {
         return textOf(this.deps.i18n, key, params);
+    }
+
+    /** Destroy any open dialog on plugin unload so no detached DOM or listener survives. */
+    dispose(): void {
+        this.dialog?.destroy();
+        this.dialog = null;
     }
 
     /** Open the dialog for one document; failures become a read-only error dialog. */
@@ -203,6 +211,11 @@ export class SyncDialog {
         });
         const briefField = field(this.t("sync.dialog.brief"), briefArea, { suffix: briefCounter });
         briefField.append(briefRule);
+        // A1: a body below the brief floor yields only a padded placeholder excerpt. Say so right
+        // here, next to the field the user must fill in — not buried in collapsed diagnostics.
+        if (preview.warnings.includes("sync.warn.shortBody")) {
+            briefField.append(hint(this.t("sync.warn.shortBody"), "jjs-hint jjs-hint--warn"));
+        }
 
         body.append(
             el("div", { class: "jjs-card" }, [
@@ -248,6 +261,7 @@ export class SyncDialog {
             categoryHolder.append(categoryFieldEl);
         };
         const mountTags = (): void => {
+            tagView?.dispose();
             clear(tagHolder);
             tagView = this.buildTagField(meta, draft, () => refresh(), newSyncTagsButton);
             tagHolder.append(tagView.root);
@@ -417,6 +431,7 @@ export class SyncDialog {
         );
 
         const cancelButton = button(this.t("sync.dialog.cancel"), () => {
+            tagView?.dispose();
             dialog.destroy();
             this.dialog = null;
         });
@@ -431,12 +446,12 @@ export class SyncDialog {
             const length = countChars(draft.brief);
             const inRange = briefState(draft.brief) === "ok";
             briefCounter.textContent = this.t("sync.dialog.briefCounter", { n: length });
-            briefCounter.className = inRange ? "jjs-hint" : "jjs-hint jjs-hint--error";
+            // A1: out of range is a *warning*, never a gate — submit auto-fits the value.
+            briefCounter.className = inRange ? "jjs-hint" : "jjs-hint jjs-hint--warn";
             briefRule.textContent = inRange
                 ? this.t("sync.dialog.briefRule")
-                : this.t("err.brief.range", { n: length });
-            briefRule.className = inRange ? "jjs-field__rule" : "jjs-field__rule jjs-field__rule--error";
-            briefField.classList.toggle("jjs-field--invalid", !inRange);
+                : this.t("sync.dialog.briefAdjust", { n: length });
+            briefRule.className = inRange ? "jjs-field__rule" : "jjs-field__rule jjs-field__rule--warn";
             titleField.classList.toggle("jjs-field--invalid", draft.title.trim().length === 0);
             categoryFieldEl?.classList.toggle("jjs-field--invalid", draft.categoryId.length === 0);
             tagView?.root.classList.toggle("jjs-field--invalid", draft.tagIds.length === 0);
@@ -469,6 +484,7 @@ export class SyncDialog {
                 }
                 overrides.confirmedPublish = true;
             }
+            tagView?.dispose();
             dialog.destroy();
             this.dialog = null;
             const result = await this.deps.engine.sync(preview.docId, overrides);
@@ -553,6 +569,7 @@ export class SyncDialog {
                     { hint: this.t("sync.dialog.tagImportHint") },
                 ),
                 syncStale: (): void => undefined,
+                dispose: (): void => undefined,
             };
         }
 
@@ -593,7 +610,7 @@ export class SyncDialog {
         const root = field(this.t("sync.dialog.tags"), chips.root);
         root.append(staleLine);
         syncStale();
-        return { root, syncStale };
+        return { root, syncStale, dispose: chips.dispose };
     }
 
     /**
@@ -612,6 +629,10 @@ export class SyncDialog {
             lines.push(hint(this.t("sync.result.degraded", { n: total })));
         }
         preview.warnings.forEach((key) => {
+            // Shown inline next to the excerpt field instead; do not state it twice.
+            if (key === "sync.warn.shortBody") {
+                return;
+            }
             lines.push(hint(this.t(key)));
         });
         if (lines.length === 0) {
@@ -630,14 +651,15 @@ export class SyncDialog {
 
     /* ---------------- validation ---------------- */
 
-    /** `null` means "submittable"; otherwise the localized reason. */
+    /**
+     * `null` means "submittable"; otherwise the localized reason.
+     *
+     * The excerpt is deliberately absent (ARCH §11 A1): an out-of-range brief is warned about in
+     * the field and auto-fitted by `fitBrief` at submit time, never used to disable the button.
+     */
     private validate(draft: DraftMeta): string | null {
         if (draft.title.trim().length === 0) {
             return this.t("sync.dialog.needTitle");
-        }
-        const length = countChars(draft.brief);
-        if (length < BRIEF_MIN || length > BRIEF_MAX) {
-            return this.t("err.brief.range", { n: length });
         }
         if (draft.categoryId.length === 0) {
             return this.t("sync.dialog.needCategory");

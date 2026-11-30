@@ -219,6 +219,9 @@ export class SettingsService {
     async getCredential(): Promise<JuejinCredential | null> {
         const vault = this.readVaultSecret();
         if (vault) {
+            // A user-created vault secret carries no knowable save time; "" is the honest
+            // "unknown" sentinel (never fabricate a timestamp). The field is internal metadata
+            // and is not rendered as a date anywhere in the UI.
             return { sessionId: vault, savedAt: "", source: "vault" };
         }
         const stored = await this.read(STORAGE_KEY.CREDENTIAL);

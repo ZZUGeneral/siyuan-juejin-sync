@@ -66,7 +66,10 @@ function isKernelAuthFailure(envelope: KernelEnvelope<unknown> | undefined): boo
 /** Normalize `assets/x.png`, `/assets/x.png` into a same-origin `/assets/…` URL. */
 export function assetUrl(assetPath: string): string {
     const relative = assetPath.replace(/^\/+/, "").replace(/^assets\//, "");
-    return `/assets/${encodeURI(relative)}`;
+    // Encode each segment with encodeURIComponent: encodeURI leaves `#`, `?` and `&` intact,
+    // which would truncate or corrupt the URL for an asset whose name contains them.
+    const encoded = relative.split("/").map((segment) => encodeURIComponent(segment)).join("/");
+    return `/assets/${encoded}`;
 }
 
 /**
@@ -221,9 +224,12 @@ export class KernelClient implements KernelApi {
         if (stored) {
             return { ok: true, path: stored };
         }
-        const error =
-            data.failedFiles?.map((file) => file?.error ?? "").filter((value) => value.length > 0).join("; ") ??
-            (data.errFiles ?? []).join("; ");
+        const failedMsg = (data.failedFiles ?? [])
+            .map((file) => file?.error ?? "")
+            .filter((value) => value.length > 0)
+            .join("; ");
+        const errFilesMsg = (data.errFiles ?? []).join("; ");
+        const error = failedMsg || errFilesMsg;
         return { ok: false, path: "", error: error || filename };
     }
 
@@ -235,10 +241,19 @@ export class KernelClient implements KernelApi {
         }
         try {
             const response = await fetch("/api/asset/upload", { method: "POST", headers, body: form });
-            if (!response.ok) {
-                return { code: -1, msg: `HTTP ${response.status}` };
+            // Read the body even on a non-2xx: the kernel often explains the failure in JSON,
+            // and dropping it would leave the user with a bare "HTTP 403" and no cause.
+            const text = await response.text();
+            let parsed: KernelEnvelope<AssetUploadData> | null = null;
+            try {
+                parsed = JSON.parse(text) as KernelEnvelope<AssetUploadData>;
+            } catch {
+                parsed = null;
             }
-            return (await response.json()) as KernelEnvelope<AssetUploadData>;
+            if (!response.ok) {
+                return { code: parsed?.code ?? -1, msg: parsed?.msg || `HTTP ${response.status}` };
+            }
+            return parsed ?? { code: -1, msg: text.slice(0, 200) || "empty response" };
         } catch (error) {
             return { code: -1, msg: error instanceof Error ? error.message : String(error) };
         }

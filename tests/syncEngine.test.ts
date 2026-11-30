@@ -512,4 +512,66 @@ describe("preview · read-only M1 view", () => {
         expect(harness.api.uploadImage).not.toHaveBeenCalled();
         expect(harness.api.createDraft).not.toHaveBeenCalled();
     });
+
+    it("warns (never blocks) when the plain-text body is shorter than the brief minimum", async () => {
+        const harness = createHarness({ content: "# T\n\nhi" });
+
+        const preview = await harness.engine.preview(DOC_ID);
+
+        expect(preview.warnings).toContain("sync.warn.shortBody");
+        // A short body is a warning, not a gate: the preview still resolves a usable view.
+        expect(preview.title).toBe("T");
+    });
+});
+
+describe("FR-28 · an imported document forward-syncs as a brand-new article", () => {
+    it("ignores a residual draft id and creates instead of overwriting the source draft", async () => {
+        const harness = createHarness({
+            attrs: {
+                [BLOCK_ATTR.STATUS]: "imported",
+                [BLOCK_ATTR.DRAFT_ID]: "draft-old",
+                [BLOCK_ATTR.ARTICLE_ID]: "article-old",
+                [BLOCK_ATTR.SOURCE_ARTICLE_ID]: "article-src",
+            },
+        });
+
+        const result = await harness.engine.sync(DOC_ID);
+
+        expect(result.ok).toBe(true);
+        expect(result.action).toBe("created");
+        expect(harness.api.createDraft).toHaveBeenCalledTimes(1);
+        // The whole point of FR-28: never reuse the imported source's draft/article ids.
+        expect(harness.api.updateDraft).not.toHaveBeenCalled();
+        // The import provenance is cleared so the *next* sync updates the new draft (FR-10).
+        expect(harness.attrsOf()[BLOCK_ATTR.SOURCE_ARTICLE_ID]).toBeUndefined();
+        expect(harness.attrsOf()[BLOCK_ATTR.STATUS]).toBe("draft");
+        expect(harness.attrsOf()[BLOCK_ATTR.DRAFT_ID]).toBe("draft-1");
+    });
+
+    it("reports action=created in the preview for an imported document", async () => {
+        const harness = createHarness({
+            attrs: {
+                [BLOCK_ATTR.STATUS]: "imported",
+                [BLOCK_ATTR.DRAFT_ID]: "draft-old",
+            },
+        });
+
+        const preview = await harness.engine.preview(DOC_ID);
+
+        expect(preview.action).toBe("created");
+    });
+});
+
+describe("retry · the busy guard matches sync()", () => {
+    it("refuses a retry while the store is busy and touches no write endpoint", async () => {
+        const harness = createHarness();
+        harness.store.patch({ busy: true });
+
+        const result = await harness.engine.retryFailedImages(DOC_ID);
+
+        expect(result.ok).toBe(false);
+        expect(result.error?.i18nKey).toBe("sync.blocked.busy");
+        expect(harness.api.createDraft).not.toHaveBeenCalled();
+        expect(harness.api.updateDraft).not.toHaveBeenCalled();
+    });
 });

@@ -16,6 +16,7 @@
 import { sha256Hex } from "../api/juejinSign";
 import type { JuejinApi, ImageProcessResult, ImageRef, ImageUploadResult, KernelApi, PreflightReport } from "../types";
 import { toSyncError } from "./errors";
+import { replaceUrlToken } from "./markdown";
 import type { Logger } from "./logger";
 
 /** Gap between two uploads; part of the risk-control mitigation (FR-20). */
@@ -130,8 +131,9 @@ export class ImagePipeline {
     /**
      * Upload every local image and rewrite the body in place.
      *
-     * Only the URL token is replaced (`split(target).join(cdnUrl)`) so the surrounding
-     * `![alt](…)` syntax is never damaged.
+     * Only complete URL tokens are replaced (boundary-aware, see {@link replaceUrlToken}) so
+     * the surrounding `![alt](…)` syntax — and any longer URL sharing the same prefix — is
+     * never damaged.
      */
     async process(markdown: string, refs: ImageRef[]): Promise<ImageProcessResult> {
         const results: ImageUploadResult[] = [];
@@ -141,9 +143,12 @@ export class ImagePipeline {
         const done = new Set<string>();
         let uploaded = 0;
         let attempts = 0;
+        let seen = 0;
 
         for (const ref of refs) {
+            seen += 1;
             if (done.has(ref.ref)) {
+                this.options.onProgress?.(seen, refs.length);
                 continue;
             }
             done.add(ref.ref);
@@ -160,6 +165,9 @@ export class ImagePipeline {
                 if (!warnings.includes("sync.warn.remoteImage")) {
                     warnings.push("sync.warn.remoteImage");
                 }
+                // Remote references count towards progress too, otherwise the bar stalls
+                // below 100% whenever the body mixes local and remote images.
+                this.options.onProgress?.(seen, refs.length);
                 continue;
             }
 
@@ -176,12 +184,15 @@ export class ImagePipeline {
             } else {
                 failed.push(result);
             }
-            this.options.onProgress?.(uploaded + failed.length, refs.length);
+            this.options.onProgress?.(seen, refs.length);
         }
 
         let output = markdown;
-        replacements.forEach((cdnUrl, token) => {
-            output = output.split(token).join(cdnUrl);
+        // Longest token first: a shorter path that is a prefix of another one must not get
+        // the chance to rewrite the longer token's occurrence.
+        const ordered = [...replacements.entries()].sort((a, b) => b[0].length - a[0].length);
+        ordered.forEach(([token, cdnUrl]) => {
+            output = replaceUrlToken(output, token, cdnUrl);
         });
 
         return {

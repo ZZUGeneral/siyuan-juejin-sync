@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
 /**
@@ -9,11 +10,14 @@ import { defineConfig } from "vitest/config";
  * `siyuan` is aliased to `tests/stubs/siyuan.ts` because the published package is types-only
  * (no runtime entry), while `api/proxy.ts` / `api/kernel.ts` import it as a value. The alias
  * is what makes the orchestration layer (`core/syncEngine.ts`) testable at all.
+ *
+ * `fileURLToPath` (not `URL.pathname`) decodes percent-encoding, so the alias still resolves
+ * when the checkout lives under a non-ASCII directory name.
  */
 export default defineConfig({
     resolve: {
         alias: {
-            siyuan: new URL("./tests/stubs/siyuan.ts", import.meta.url).pathname,
+            siyuan: fileURLToPath(new URL("./tests/stubs/siyuan.ts", import.meta.url)),
         },
     },
     test: {

@@ -13,9 +13,9 @@
  *    between the pre-flight and the draft submission.
  */
 import type { JuejinApi, DraftInput, DocBinding, KernelApi, SyncAction, SyncPreview, SyncResult, SyncStatus } from "../types";
-import { ErrorKind } from "../types";
+import { BRIEF_MIN, ErrorKind } from "../types";
 import { draftUrl } from "../api/juejin";
-import { countChars, buildBrief, fitBrief } from "./brief";
+import { countChars, buildBrief, fitBrief, plainText } from "./brief";
 import { BindingService } from "./binding";
 import { toSyncError, isPublishedHint, SyncError } from "./errors";
 import { ImagePipeline } from "./images";
@@ -54,6 +54,8 @@ interface LastRun {
     markdown: string;
     /** Locally failed references, so a retry re-uploads only those. */
     failedRefs: Array<{ ref: string; assetPath?: string }>;
+    /** Degradations of the last full run, so a retry result stays truthful about partial. */
+    degradations: SyncResult["degradations"];
     meta: DraftInput;
     draftId: string;
 }
@@ -82,6 +84,14 @@ export class SyncEngine {
         const meta = await this.resolveMeta(settings, binding, notebook, {});
         const title = this.composeTitle(settings, extractTitle(clean.markdown) || this.titleFromPath(doc.hPath));
 
+        // A1: a body shorter than the brief floor cannot yield a real excerpt — the generated
+        // brief would be padded repetition. Surface that as an explicit "write it yourself"
+        // warning instead of letting it pass silently.
+        const warnings = [...clean.warnings];
+        if (countChars(plainText(clean.markdown)) < BRIEF_MIN) {
+            warnings.push("sync.warn.shortBody");
+        }
+
         return {
             docId,
             notebook,
@@ -89,14 +99,16 @@ export class SyncEngine {
             brief: buildBrief(clean.markdown, { fallback: this.deps.translate("sync.brief.fallback") }),
             categoryId: meta.categoryId,
             tagIds: meta.tagIds,
-            action: binding.draftId ? "updated" : "created",
+            // FR-28: an imported document always starts a new article, even if a stale draft-id
+            // survived from before the import.
+            action: binding.draftId && binding.status !== "imported" ? "updated" : "created",
             status: binding.status ?? "unsynced",
             publishMode: settings.publishMode,
             binding,
             imageTotal: clean.imageRefs.length,
             contentLength: countChars(clean.markdown),
             degradations: clean.degradations,
-            warnings: clean.warnings,
+            warnings,
         };
     }
 
@@ -205,9 +217,14 @@ export class SyncEngine {
 
         // ---- submit
         this.progress("sync.progress.submitting", 0, 0);
-        const existingDraftId = binding.draftId ?? "";
+        // FR-28: an imported document is a *new* article on the forward path. Even if a stale
+        // forward binding survived on the block (e.g. an overwrite import from an older plugin
+        // version), never update that draft — it belongs to a different article and updating it
+        // would silently overwrite the original Juejin draft.
+        const isImported = binding.status === "imported";
+        const existingDraftId = isImported ? "" : (binding.draftId ?? "");
         let draftId = existingDraftId;
-        let articleId = binding.articleId ?? "";
+        let articleId = isImported ? "" : (binding.articleId ?? "");
         let action: SyncAction = existingDraftId ? "updated" : "created";
 
         if (settings.publishMode === "publish" && !overrides.confirmedPublish) {
@@ -281,12 +298,17 @@ export class SyncEngine {
             tagIds: meta.tagIds,
             brief,
             lastError: "",
+            // FR-28: once an imported document has been synced forward it is bound to the NEW
+            // draft; dropping the import provenance keeps the next sync an update (FR-10)
+            // instead of creating yet another article.
+            ...(isImported ? { sourceArticleId: "" } : {}),
         });
 
         this.lastRun = {
             docId,
             markdown: images.markdown,
             failedRefs: images.failed.map((item) => ({ ref: item.ref, assetPath: item.assetPath })),
+            degradations: clean.degradations,
             meta: input,
             draftId,
         };
@@ -322,6 +344,16 @@ export class SyncEngine {
      * Falls back to a full sync when there is nothing to retry (e.g. after a restart).
      */
     async retryFailedImages(docId: string): Promise<SyncResult> {
+        // Same busy guard as sync(): a retry running concurrently with a sync would race two
+        // updateDraft/createDraft calls against the same draft and corrupt the busy flag.
+        if (this.deps.store.getState().busy) {
+            return this.blockedResult(
+                docId,
+                new Date().toISOString(),
+                Date.now(),
+                new SyncError(ErrorKind.UNKNOWN, { i18nKey: "sync.blocked.busy" }),
+            );
+        }
         const last = this.lastRun;
         if (!last || last.docId !== docId || last.failedRefs.length === 0) {
             return this.sync(docId);
@@ -345,9 +377,15 @@ export class SyncEngine {
             const images = await this.deps.pipeline.process(last.markdown, refs);
             const markdown = images.markdown;
             await this.deps.api.updateDraft(last.draftId, { ...last.meta, markdown });
+            // Keep the binding truthful after a successful retry (FR-09): refresh sync-time and
+            // clear the stale failure note; the content hash is unchanged (S0–S3 output).
+            await this.deps.binding.write(docId, {
+                syncTime: new Date().toISOString(),
+                lastError: "",
+            });
             const result: SyncResult = {
                 ok: true,
-                partial: images.failed.length > 0,
+                partial: images.failed.length > 0 || last.degradations.length > 0,
                 docId,
                 action: "updated",
                 status: "draft",
@@ -357,7 +395,7 @@ export class SyncEngine {
                 imageTotal: images.total,
                 imageUploaded: images.uploaded,
                 imageFailed: images.failed,
-                degradations: [],
+                degradations: last.degradations,
                 warnings: images.warnings,
                 brief: last.meta.briefContent,
                 startedAt,

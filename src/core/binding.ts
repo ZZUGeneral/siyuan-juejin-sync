@@ -63,7 +63,8 @@ export function bindingToAttrs(binding: DocBinding): Record<string, string> {
         attrs[BLOCK_ATTR.SOURCE_ARTICLE_ID] = binding.sourceArticleId;
     }
     if (binding.lastError) {
-        attrs[BLOCK_ATTR.LAST_ERROR] = binding.lastError.slice(0, MAX_ERROR_LENGTH);
+        // Code-point slice so a surrogate pair (emoji) is never cut in half at the 200-char cap.
+        attrs[BLOCK_ATTR.LAST_ERROR] = Array.from(binding.lastError).slice(0, MAX_ERROR_LENGTH).join("");
     }
     if (binding.brief) {
         attrs[BLOCK_ATTR.BRIEF] = binding.brief;

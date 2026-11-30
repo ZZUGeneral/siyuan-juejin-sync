@@ -114,6 +114,10 @@ export class SyncStore {
                 // A broken listener must never break the store.
             }
         });
-        this.onChange?.(this.state);
+        try {
+            this.onChange?.(this.state);
+        } catch {
+            // A broken persistence hook must never break the store either.
+        }
     }
 }

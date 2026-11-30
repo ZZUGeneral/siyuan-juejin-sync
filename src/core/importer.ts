@@ -16,7 +16,7 @@ import type { Logger } from "./logger";
 import type { BindingService } from "./binding";
 import { countChars, plainText } from "./brief";
 import { toSyncError, SyncError } from "./errors";
-import { collectImageRefs } from "./markdown";
+import { collectImageRefs, replaceUrlToken } from "./markdown";
 import { effectivePathTemplate } from "./settings";
 import type { SettingsService } from "./settings";
 import type {
@@ -128,11 +128,12 @@ export function sniffMime(bytes: ArrayBuffer, url: string): string {
 
 /** Strip the characters SiYuan does not accept inside a document path segment. */
 export function sanitizePathSegment(value: string): string {
-    return value
+    const cleaned = value
         .replace(/[\\/:*?"<>|]/g, "_")
         .replace(/\s+/g, " ")
-        .trim()
-        .slice(0, 120);
+        .trim();
+    // Code-point slice: a UTF-16 .slice could cut a surrogate pair (emoji) in half.
+    return Array.from(cleaned).slice(0, 120).join("");
 }
 
 /** Placeholder used by the path template. */
@@ -187,7 +188,10 @@ export class Importer {
 
     /**
      * Accept `https://juejin.cn/post/<id>`, the share URL with query string, an `editor/drafts`
-     * link, or a bare numeric id.
+     * link, or a bare numeric id (FR-22 ①: exactly these three shapes).
+     *
+     * Deliberately no "grab any long number out of arbitrary text" fallback: a timestamp or
+     * order number pasted by mistake must not be imported as an article id.
      *
      * @returns The article id, or `""` when nothing usable was found.
      */
@@ -196,16 +200,16 @@ export class Importer {
         if (text.length === 0) {
             return "";
         }
-        const bare = /^(\d{10,})$/.exec(text);
+        const bare = /^(\d{6,20})$/.exec(text);
         if (bare) {
             return bare[1];
         }
-        const inUrl = /juejin\.cn\/(?:post|editor\/drafts)\/(\d{10,})/.exec(text);
+        const inUrl = /juejin\.cn\/(?:post|editor\/drafts)\/(\d{6,20})(?!\d)/.exec(text);
         if (inUrl) {
             return inUrl[1];
         }
-        const loose = /(?:^|\D)(\d{12,})(?:\D|$)/.exec(text);
-        return loose ? loose[1] : "";
+        const pathOnly = /^\/post\/(\d{6,20})(?!\d)/.exec(text);
+        return pathOnly ? pathOnly[1] : "";
     }
 
     /* ---------------- preview ---------------- */
@@ -258,6 +262,35 @@ export class Importer {
         return this.deps.binding.findBySourceArticleId(articleId);
     }
 
+    /**
+     * Append ` (2)`, ` (3)`, … until the document path is free in this notebook.
+     * A lookup failure degrades to the original path — the kernel remains the last authority.
+     */
+    private async uniqueDocPath(notebook: string, path: string): Promise<string> {
+        const escape = (value: string): string => value.replace(/'/g, "''");
+        const taken = async (candidate: string): Promise<boolean> => {
+            const rows = await this.deps.kernel.querySql<{ id: string }>(
+                `SELECT id FROM blocks WHERE type = 'd' AND box = '${escape(notebook)}' AND hpath = '${escape(candidate)}' LIMIT 1`,
+            );
+            return rows.length > 0;
+        };
+        try {
+            if (!(await taken(path))) {
+                return path;
+            }
+            for (let suffix = 2; suffix <= 50; suffix += 1) {
+                const candidate = `${path} (${suffix})`;
+                if (!(await taken(candidate))) {
+                    return candidate;
+                }
+            }
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            this.deps.logger.warn(`path dedup lookup failed, using original path: ${message}`);
+        }
+        return path;
+    }
+
     /* ---------------- import ---------------- */
 
     /** Execute the import. Never throws; every failure is described by `error`. */
@@ -289,7 +322,7 @@ export class Importer {
 
         const warnings = [...preview.warnings];
         const existing = await this.findExisting(articleId);
-        if (existing && !request.overwrite) {
+        if (existing && !request.overwrite && !request.saveAs) {
             return {
                 ok: false,
                 title: preview.title,
@@ -316,29 +349,44 @@ export class Importer {
             request.path.trim().length > 0
                 ? request.path
                 : effectivePathTemplate(settings, this.t("import.path.defaultTemplate"));
-        const path = buildDocPath(template, preview.title);
 
         try {
             let docId = "";
             let contentReplaced = false;
-            if (existing && request.overwrite && this.deps.replaceDocContent) {
+            if (existing && request.overwrite && !request.saveAs && this.deps.replaceDocContent) {
                 try {
                     await this.deps.replaceDocContent(existing, relocation.markdown);
                     docId = existing;
                     contentReplaced = true;
                 } catch (error) {
                     const message = error instanceof Error ? error.message : String(error);
-                    // Falling back keeps the import useful instead of turning it into a failure.
+                    // Falling back keeps the import useful instead of turning it into a failure,
+                    // but the user asked for an overwrite — tell them a new document was created.
                     this.deps.logger.warn(`in-place replace failed, creating a new document: ${message}`);
+                    warnings.push("import.warn.overwriteFallback");
                 }
             }
             if (!contentReplaced) {
+                // "重名追加序号": never create a second document under an already-taken path
+                // (save-as, overwrite fallback, or a plain title collision).
+                const path = await this.uniqueDocPath(request.notebook, buildDocPath(template, preview.title));
                 docId = await this.deps.kernel.createDocWithMd(request.notebook, path, relocation.markdown);
             }
             await this.deps.binding.write(docId, {
                 sourceArticleId: articleId,
                 status: "imported",
                 syncTime: new Date().toISOString(),
+                // FR-28: an import must never leave a forward binding behind. On the overwrite
+                // path the document may have been synced before; a surviving draft-id would make
+                // the next forward sync UPDATE that old draft with this article's content.
+                // Explicit empty values remove the attributes (see BindingService.write).
+                articleId: "",
+                draftId: "",
+                contentHash: "",
+                categoryId: "",
+                tagIds: [],
+                lastError: "",
+                brief: "",
             });
             this.deps.logger.info(`imported ${articleId} -> ${docId} images=${relocation.relocated}/${relocation.total}`);
             return {
@@ -400,7 +448,7 @@ export class Importer {
                     failed.push(url);
                     continue;
                 }
-                output = output.split(url).join(outcome.path);
+                output = replaceUrlToken(output, url, outcome.path);
                 relocated += 1;
             } catch (error) {
                 const message = error instanceof Error ? error.message : String(error);

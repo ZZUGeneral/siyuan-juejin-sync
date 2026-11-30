@@ -98,7 +98,8 @@ export class HttpProxy {
     private readonly logger: Logger;
     private timeoutMs: number;
     private minIntervalMs: number;
-    private lastRequestAt = 0;
+    /** Serializes spaced requests; each link resolves only after the previous request finishes. */
+    private chain: Promise<unknown> = Promise.resolve();
 
     constructor(options: HttpProxyOptions) {
         this.logger = options.logger;
@@ -117,7 +118,7 @@ export class HttpProxy {
     }
 
     /** JSON POST with an optional body. */
-    async postJson(url: string, body: unknown, headers?: Record<string, string>): Promise<ProxyResponse> {
+    async postJson(url: string, body: unknown, headers?: Record<string, string>, timeoutMs?: number): Promise<ProxyResponse> {
         const text = typeof body === "string" ? body : JSON.stringify(body ?? {});
         return this.request({
             url,
@@ -125,12 +126,13 @@ export class HttpProxy {
             text,
             contentType: "application/json",
             headers: { "Content-Type": "application/json", ...(headers ?? {}) },
+            timeoutMs,
         });
     }
 
     /** JSON GET (no body). */
-    async getJson(url: string, headers?: Record<string, string>): Promise<ProxyResponse> {
-        return this.request({ url, method: "GET", headers });
+    async getJson(url: string, headers?: Record<string, string>, timeoutMs?: number): Promise<ProxyResponse> {
+        return this.request({ url, method: "GET", headers, timeoutMs });
     }
 
     /** Binary POST (`payloadEncoding: "base64"`). */
@@ -156,8 +158,21 @@ export class HttpProxy {
      *         with `status >= 400`; the body is preserved so callers can parse `err_no`.
      */
     async request(req: ProxyRequest): Promise<ProxyResponse> {
-        await this.waitForSlot();
+        if (this.minIntervalMs <= 0) {
+            return this.performRequest(req);
+        }
+        // Serialize outgoing requests and hold a full minimum gap after each one *finishes*
+        // (end-to-start). A bare `lastRequestAt` check has no mutex, so concurrent callers all
+        // read the same timestamp and slip past FR-20's spacing; chaining closes that race.
+        const task = this.chain.then(() => this.performRequest(req));
+        this.chain = task.then(
+            () => sleep(this.minIntervalMs),
+            () => sleep(this.minIntervalMs),
+        );
+        return task;
+    }
 
+    private async performRequest(req: ProxyRequest): Promise<ProxyResponse> {
         const headers: Record<string, string> = {
             "User-Agent": DEFAULT_USER_AGENT,
             Accept: "application/json, text/plain, */*",
@@ -190,7 +205,7 @@ export class HttpProxy {
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             this.logger.error(`proxy transport threw ${redactUrl(req.url)} ${message}`);
-            throw new ProxyError({ reason: "transport", url: req.url, code: -1, body: message });
+            throw new ProxyError({ reason: "transport", url: req.url, code: -1, body: message, elapsedMs: Date.now() - startedAt });
         }
 
         if (!response || response.code !== 0) {
@@ -199,6 +214,7 @@ export class HttpProxy {
                 url: req.url,
                 code: response?.code ?? -1,
                 body: response?.msg ?? "",
+                elapsedMs: Date.now() - startedAt,
             });
         }
 
@@ -218,22 +234,9 @@ export class HttpProxy {
         this.logger.info(`${req.method ?? "GET"} ${redactUrl(req.url)} → status=${status} elapsed=${result.elapsedMs}ms bytes=${body.length}`);
 
         if (status >= 400) {
-            throw new ProxyError({ reason: "http", url: req.url, status, body });
+            throw new ProxyError({ reason: "http", url: req.url, status, body, elapsedMs: result.elapsedMs });
         }
         return result;
-    }
-
-    /** Enforce the minimum gap between two requests (FR-20). */
-    private async waitForSlot(): Promise<void> {
-        if (this.minIntervalMs <= 0) {
-            return;
-        }
-        const elapsed = Date.now() - this.lastRequestAt;
-        const wait = this.minIntervalMs - elapsed;
-        if (this.lastRequestAt > 0 && wait > 0) {
-            await sleep(wait);
-        }
-        this.lastRequestAt = Date.now();
     }
 }
 

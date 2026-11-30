@@ -111,12 +111,13 @@ export function stripFrontMatter(markdown: string): FrontMatterResult {
  * ------------------------------------------------------------------ */
 
 /**
- * Matches a real attribute list: `{: ` followed by one or more `key="value"` pairs.
+ * Matches a real attribute list: `{:` followed by one or more `key="value"` pairs.
  *
  * Requiring the quoted-pair shape (instead of a bare `{:` … `}`) keeps JSON / template
- * snippets inside code blocks intact.
+ * snippets inside code blocks intact; S1 additionally runs outside code regions, so the
+ * whitespace after `{:` may be absent (`{:id="…"}`) without risking code samples.
  */
-const IAL_PATTERN = /\{\:[ \t]+(?:[A-Za-z_][\w:-]*="[^"\n]*"[ \t]*)+\}/g;
+const IAL_PATTERN = /\{\:[ \t]*(?:[A-Za-z_][\w:-]*="[^"\n]*"[ \t]*)+\}/g;
 
 export interface BlockAttrResult {
     markdown: string;
@@ -127,19 +128,24 @@ export interface BlockAttrResult {
 /**
  * S1: remove block attributes (`{: id="…"}`) and stray zero-width characters.
  *
+ * Code regions (fenced blocks and inline spans) are passed through untouched: a code sample
+ * that *documents* IAL syntax or contains trailing whitespace must survive verbatim.
+ *
  * @param markdown Output of S0.
  */
 export function stripBlockAttrs(markdown: string): BlockAttrResult {
     let removed = 0;
     let sample: string | undefined;
 
-    const withoutIal = markdown.replace(IAL_PATTERN, (match: string) => {
-        removed += 1;
-        if (!sample) {
-            sample = match.slice(0, 80);
-        }
-        return "";
-    });
+    const withoutIal = transformOutsideCode(markdown, (chunk) =>
+        chunk.replace(IAL_PATTERN, (match: string) => {
+            removed += 1;
+            if (!sample) {
+                sample = match.slice(0, 80);
+            }
+            return "";
+        }),
+    );
     IAL_PATTERN.lastIndex = 0;
 
     // Zero-width space and BOM survive the export and render as invisible gaps on Juejin.
@@ -148,9 +154,11 @@ export function stripBlockAttrs(markdown: string): BlockAttrResult {
     // spaces** before a newline is the GFM hard line break (`<br>`). Dropping them merged two
     // visual lines into one on Juejin, so that exact run is preserved while single spaces and
     // tabs-indented runs (export noise) are still removed.
-    const cleaned = withoutIal
-        .replace(/[\u200b\ufeff]/g, "")
-        .replace(/[ \t]+$/gm, (run: string) => (run === "  " ? run : ""));
+    const cleaned = transformOutsideCode(withoutIal, (chunk) =>
+        chunk
+            .replace(/[\u200b\ufeff]/g, "")
+            .replace(/[ \t]+$/gm, (run: string) => (run === "  " ? run : "")),
+    );
     return { markdown: cleaned, removed, sample };
 }
 
@@ -185,6 +193,9 @@ export interface UnsupportedBlockResult {
 /**
  * S2: replace blocks that cannot survive the trip with a single placeholder line.
  *
+ * Only runs outside code regions: an HTML sample inside a fence is documentation, not a
+ * widget, and must not be replaced (or have its `<div>` tags stripped).
+ *
  * @param markdown Output of S1.
  * @param placeholder Placeholder builder (i18n resolved by the caller).
  */
@@ -192,23 +203,25 @@ export function replaceUnsupportedBlocks(
     markdown: string,
     placeholder: (kind: UnsupportedBlockKind) => string,
 ): UnsupportedBlockResult {
-    let result = markdown;
     const counts: Record<string, number> = {};
     const samples: Partial<Record<UnsupportedBlockKind, string>> = {};
 
-    BLOCK_RULES.forEach((rule) => {
-        result = result.replace(rule.pattern, (match: string) => {
-            counts[rule.kind] = (counts[rule.kind] ?? 0) + 1;
-            if (!samples[rule.kind]) {
-                samples[rule.kind] = match.slice(0, 80);
-            }
-            return `\n${placeholder(rule.kind)}\n`;
+    const result = transformOutsideCode(markdown, (chunk) => {
+        let text = chunk;
+        BLOCK_RULES.forEach((rule) => {
+            text = text.replace(rule.pattern, (match: string) => {
+                counts[rule.kind] = (counts[rule.kind] ?? 0) + 1;
+                if (!samples[rule.kind]) {
+                    samples[rule.kind] = match.slice(0, 80);
+                }
+                return `\n${placeholder(rule.kind)}\n`;
+            });
         });
-    });
 
-    // Nested `<div>` wrappers leave stray closing tags behind once the outer block is gone;
-    // drop the bare tags so the body does not render as literal HTML.
-    result = result.replace(/<div\b[^>]*>/g, "").replace(/<\/div>/g, "");
+        // Nested `<div>` wrappers leave stray closing tags behind once the outer block is gone;
+        // drop the bare tags so the body does not render as literal HTML.
+        return text.replace(/<div\b[^>]*>/g, "").replace(/<\/div>/g, "");
+    });
 
     return { markdown: result, counts, samples };
 }
@@ -232,7 +245,8 @@ export interface ReferenceResult {
 /**
  * S3: downgrade SiYuan references to plain text.
  *
- * Runs before S4 so the image scanner only ever sees real image syntax.
+ * Runs before S4 so the image scanner only ever sees real image syntax. Code regions are
+ * exempt: `((id "text"))` or `siyuan://` inside a code sample is documentation and stays.
  *
  * @param markdown Output of S2.
  */
@@ -241,55 +255,51 @@ export function downgradeRefs(markdown: string): ReferenceResult {
     let docRefs = 0;
     let sample: string | undefined;
 
-    // `[label](siyuan://blocks/<id>)` → label
-    let result = markdown.replace(DOC_REF_LINK_PATTERN, (match: string, label: string) => {
-        docRefs += 1;
-        if (!sample) {
-            sample = match.slice(0, 80);
-        }
-        return label;
-    });
+    const result = transformOutsideCode(markdown, (chunk) => {
+        // `[label](siyuan://blocks/<id>)` → label
+        let text = chunk.replace(DOC_REF_LINK_PATTERN, (match: string, label: string) => {
+            docRefs += 1;
+            if (!sample) {
+                sample = match.slice(0, 80);
+            }
+            return label;
+        });
 
-    // `((<id> "text"))` → text, `((<id>))` → id
-    result = result.replace(BLOCK_REF_PATTERN, (match: string, id: string, text?: string) => {
-        blockRefs += 1;
-        if (!sample) {
-            sample = match.slice(0, 80);
-        }
-        return text && text.length > 0 ? text : id;
-    });
+        // `((<id> "text"))` → text, `((<id>))` → id
+        text = text.replace(BLOCK_REF_PATTERN, (match: string, id: string, text2?: string) => {
+            blockRefs += 1;
+            if (!sample) {
+                sample = match.slice(0, 80);
+            }
+            return text2 && text2.length > 0 ? text2 : id;
+        });
 
-    // `[[<id>]]` / `[[<text>]]` → text when it is not an id, otherwise dropped
-    result = result.replace(WIKI_REF_PATTERN, (match: string, inner: string) => {
-        docRefs += 1;
-        if (!sample) {
-            sample = match.slice(0, 80);
-        }
-        return /^\d{14}-[0-9a-z]{7}$/.test(inner.trim()) ? "" : inner;
-    });
+        // `[[<id>]]` / `[[<text>]]` → text when it is not an id, otherwise dropped
+        text = text.replace(WIKI_REF_PATTERN, (match: string, inner: string) => {
+            docRefs += 1;
+            if (!sample) {
+                sample = match.slice(0, 80);
+            }
+            return /^\d{14}-[0-9a-z]{7}$/.test(inner.trim()) ? "" : inner;
+        });
 
-    // Any leftover bare `siyuan://…` URL cannot resolve outside SiYuan.
-    result = result.replace(BARE_SIYUAN_URL_PATTERN, () => {
-        docRefs += 1;
-        return "";
+        // Any leftover bare `siyuan://…` URL cannot resolve outside SiYuan.
+        text = text.replace(BARE_SIYUAN_URL_PATTERN, () => {
+            docRefs += 1;
+            return "";
+        });
+        return text;
     });
 
     return { markdown: result, blockRefs, docRefs, sample };
 }
 
 /* ------------------------------------------------------------------ *
- * S4 helper · code-region stripping (pure, reused by images.ts)
+ * Code-region protection (pure, shared by S1–S3 and the S4 scan)
  * ------------------------------------------------------------------ */
 
-/**
- * Blank out fenced code blocks and inline code spans.
- *
- * The returned copy is only used for **scanning**; replacements always apply to the original
- * text, so code samples survive untouched.
- *
- * @param markdown Markdown body.
- */
-export function stripCodeRegions(markdown: string): string {
+/** Blank out fenced code blocks only (inline code spans are kept). */
+export function stripFencedBlocks(markdown: string): string {
     const lines = markdown.split("\n");
     const kept: string[] = [];
     let fence: string | null = null;
@@ -311,11 +321,94 @@ export function stripCodeRegions(markdown: string): string {
         kept.push(line);
     });
 
-    return kept.join("\n").replace(/`[^`\n]*`/g, "");
+    return kept.join("\n");
 }
 
-/** `![alt](target "title")` — target excludes whitespace and the closing paren. */
-const IMAGE_PATTERN = /!\[([^\]]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)/g;
+/**
+ * Apply `transform` to everything **outside** code regions.
+ *
+ * Fenced blocks pass through verbatim; inside the remaining text, inline code spans
+ * (`` `…` ``) are also exempt. Consecutive non-fence lines are transformed as one chunk so
+ * multi-line constructs (super blocks, HTML blocks) still match. This is what keeps S1–S3
+ * from rewriting code samples that merely *document* IAL / reference / HTML syntax.
+ */
+export function transformOutsideCode(markdown: string, transform: (text: string) => string): string {
+    const lines = markdown.split("\n");
+    const out: string[] = [];
+    let buffer: string[] = [];
+    let fence: string | null = null;
+
+    const flush = (): void => {
+        if (buffer.length === 0) {
+            return;
+        }
+        const chunk = buffer.join("\n");
+        // Odd segments of the split are inline code spans — keep them verbatim.
+        const parts = chunk.split(/(`[^`\n]*`)/g);
+        out.push(parts.map((part, index) => (index % 2 === 1 ? part : transform(part))).join(""));
+        buffer = [];
+    };
+
+    lines.forEach((line) => {
+        const match = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
+        if (fence) {
+            out.push(line);
+            if (match && match[1][0] === fence[0] && match[1].length >= fence.length) {
+                fence = null;
+            }
+            return;
+        }
+        if (match) {
+            flush();
+            fence = match[1];
+            out.push(line);
+            return;
+        }
+        buffer.push(line);
+    });
+    flush();
+
+    return out.join("\n");
+}
+
+/**
+ * Replace every occurrence of `from` that stands as a **complete URL / path token**.
+ *
+ * A match only counts when the following character cannot continue the token (`)`,
+ * whitespace, a quote, `<`, `>` or end of input), so replacing `assets/a.png` never damages
+ * `assets/a.png?rev=2` or `assets/a.pngx`. This is the boundary-aware form of the
+ * "split/join on the URL token only" rule (§5.2.1 S4).
+ */
+export function replaceUrlToken(markdown: string, from: string, to: string): string {
+    if (from.length === 0 || from === to) {
+        return markdown;
+    }
+    const escaped = from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return markdown.replace(new RegExp(`${escaped}(?=[)\\s"'<>]|$)`, "g"), () => to);
+}
+
+/* ------------------------------------------------------------------ *
+ * S4 helper · code-region stripping (pure, reused by images.ts)
+ * ------------------------------------------------------------------ */
+
+/**
+ * Blank out fenced code blocks and inline code spans.
+ *
+ * The returned copy is only used for **scanning**; replacements always apply to the original
+ * text, so code samples survive untouched.
+ *
+ * @param markdown Markdown body.
+ */
+export function stripCodeRegions(markdown: string): string {
+    return stripFencedBlocks(markdown).replace(/`[^`\n]*`/g, "");
+}
+
+/**
+ * `![alt](target "title")` — target excludes whitespace and the closing paren, but allows
+ * one level of balanced parentheses (CommonMark) and escaped parens, so URLs like
+ * `https://en.wikipedia.org/wiki/Foo_(bar)` are not truncated at the first `)`.
+ */
+const IMAGE_PATTERN = /!\[([^\]]*)\]\(\s*<?((?:[^()\s>]|\\[()]|\([^()\s>]*\))+)>?(?:\s+"[^"]*")?\s*\)/g;
 
 /**
  * Classify one image target.
@@ -328,6 +421,14 @@ export function classifyImageTarget(target: string): ImageRef {
         return { kind: "data", ref };
     }
     if (/^https?:\/\//i.test(ref)) {
+        return { kind: "remote", ref, sourceUrl: ref };
+    }
+    if (ref.startsWith("//")) {
+        // Protocol-relative URL: remote, resolved against https for any later download.
+        return { kind: "remote", ref, sourceUrl: `https:${ref}` };
+    }
+    if (/^[a-z][a-z0-9+.-]*:/i.test(ref)) {
+        // Any other scheme (ftp:, …) is external too — never treat it as a local asset.
         return { kind: "remote", ref, sourceUrl: ref };
     }
     const assetPath = ref.replace(/^\.?\//, "");
@@ -434,14 +535,18 @@ export function sanitize(markdown: string, options: SanitizeOptions): SanitizeOu
 /**
  * Extract a usable title: an H1 if present, otherwise the first non-empty line.
  *
+ * Fenced code is masked first so a `# comment` line inside a bash block is never mistaken
+ * for the document heading. Inline code is kept — `# Using \`foo\`` is a real title.
+ *
  * @param markdown Body after S0.
  */
 export function extractTitle(markdown: string): string {
-    const heading = /^#[ \t]+(.+)$/m.exec(markdown);
+    const scannable = stripFencedBlocks(markdown);
+    const heading = /^#[ \t]+(.+)$/m.exec(scannable);
     if (heading) {
         return heading[1].trim();
     }
-    const firstLine = markdown
+    const firstLine = scannable
         .split("\n")
         .map((line) => line.trim())
         .find((line) => line.length > 0 && !line.startsWith("!") && !line.startsWith("<"));

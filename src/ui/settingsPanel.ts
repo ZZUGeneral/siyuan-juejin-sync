@@ -68,6 +68,8 @@ export class SettingsPanel {
     private refreshCredentialView?: () => Promise<void>;
     /** The credential input, cleared once the secret is persisted. */
     private sessionInputEl?: HTMLInputElement;
+    /** Cancels the meta tag-picker's pending debounced search on teardown. */
+    private metaChipsDispose?: () => void;
 
     constructor(deps: SettingsPanelDeps) {
         this.deps = deps;
@@ -91,6 +93,8 @@ export class SettingsPanel {
         };
         this.refreshCredentialView = undefined;
         this.sessionInputEl = undefined;
+        this.metaChipsDispose?.();
+        this.metaChipsDispose = undefined;
 
         this.dialog?.destroy();
         const dialog = new Dialog({
@@ -108,6 +112,17 @@ export class SettingsPanel {
             this.buildSyncGroup(),
             this.buildAdvancedGroup(),
         );
+    }
+
+    /** Destroy the dialog on plugin unload so no detached DOM or listener survives. */
+    dispose(): void {
+        this.metaChipsDispose?.();
+        this.metaChipsDispose = undefined;
+        this.dialog?.destroy();
+        this.dialog = null;
+        this.state = null;
+        this.refreshCredentialView = undefined;
+        this.sessionInputEl = undefined;
     }
 
     /* ---------------- group 1: account & credential ---------------- */
@@ -176,7 +191,7 @@ export class SettingsPanel {
         const saveButton = button(
             this.t("settings.save.button"),
             () => {
-                void this.save(probeLine);
+                void this.save(probeLine, saveButton);
             },
             { kind: "primary" },
         );
@@ -239,7 +254,7 @@ export class SettingsPanel {
         if (probe.state === "expired") {
             target.className = "jjs-hint jjs-hint--error";
             target.append(
-                badge(this.t("settings.credential.clear"), "error"),
+                badge(this.t("settings.credential.expired"), "error"),
                 document.createTextNode(" "),
                 document.createTextNode(this.t("settings.test.expired")),
             );
@@ -262,13 +277,19 @@ export class SettingsPanel {
     }
 
     /** Persist the settings (and the credential when the user typed a fresh one). */
-    private async save(probeLine: HTMLElement): Promise<void> {
+    private async save(probeLine: HTMLElement, saveButton: HTMLButtonElement): Promise<void> {
         const state = this.state as PanelState;
         if (!state.settings.riskAccepted) {
             probeLine.className = "jjs-hint jjs-hint--error";
             probeLine.textContent = this.t("settings.save.noRisk");
             return;
         }
+        // Guard against a double-click firing two concurrent saves (the writes are idempotent,
+        // but the interleaved probe/credential refresh would race the UI).
+        if (saveButton.disabled) {
+            return;
+        }
+        saveButton.disabled = true;
         try {
             // Settings must be written *before* the credential: `setCredential()` re-reads the
             // risk flag from disk and refuses to store a secret while it is still false, so the
@@ -307,6 +328,8 @@ export class SettingsPanel {
             const message = error instanceof Error ? error.message : String(error);
             probeLine.className = "jjs-hint jjs-hint--error";
             probeLine.textContent = this.t("settings.save.failed", { msg: message });
+        } finally {
+            saveButton.disabled = !state.settings.riskAccepted;
         }
     }
 
@@ -319,8 +342,11 @@ export class SettingsPanel {
         const metaLine = el("div", { class: "jjs-hint" });
         const categoryHolder = el("div", { class: "jjs-field__body" });
         const tagHolder = el("div", { class: "jjs-field__body" });
+        let metaChips: { dispose: () => void } | null = null;
 
         const renderMeta = (): void => {
+            metaChips?.dispose();
+            metaChips = null;
             clear(categoryHolder);
             clear(tagHolder);
             const categories = state.meta?.categories ?? [];
@@ -361,6 +387,8 @@ export class SettingsPanel {
                         remove: this.t("sync.dialog.tagRemove"),
                     },
                 });
+                metaChips = chips;
+                this.metaChipsDispose = chips.dispose;
                 tagHolder.append(chips.root);
                 // Cached meta written by an older build can carry ids in place of names; say so
                 // instead of showing a wall of 19-digit numbers with no explanation.
@@ -427,6 +455,8 @@ export class SettingsPanel {
         group.append(field(this.t("settings.category.label"), categoryHolder));
         group.append(field(this.t("settings.tag.label"), tagHolder));
 
+        const modeHintFor = (mode: string): string =>
+            mode === "publish" ? this.t("settings.mode.publishWarn") : this.t("settings.mode.draftHint");
         const modeSelect = selectField(
             [
                 { value: "draft", label: this.t("settings.mode.draft") },
@@ -435,10 +465,11 @@ export class SettingsPanel {
             state.settings.publishMode,
             (value) => {
                 state.settings = { ...state.settings, publishMode: value === "publish" ? "publish" : "draft" };
-                modeHint.textContent = this.t("settings.mode.publishWarn");
+                modeHint.textContent = modeHintFor(state.settings.publishMode);
+                modeHint.className = state.settings.publishMode === "publish" ? "jjs-hint jjs-hint--warn" : "jjs-hint";
             },
         );
-        const modeHint = hint(this.t("settings.mode.publishWarn"));
+        const modeHint = hint(modeHintFor(state.settings.publishMode), state.settings.publishMode === "publish" ? "jjs-hint jjs-hint--warn" : "jjs-hint");
         group.append(field(this.t("settings.mode.label"), modeSelect));
         group.append(modeHint);
 
@@ -452,6 +483,8 @@ export class SettingsPanel {
             state.settings = { ...state.settings, showInDocMenu: checked };
         });
         group.append(docMenu.root);
+        // The command palette entry is registered at onload, so toggling it needs a reload; say so.
+        group.append(hint(this.t("settings.showInDocMenu.hint")));
 
         const prefix = textInput({
             value: state.settings.titlePrefix,
@@ -536,11 +569,12 @@ export class SettingsPanel {
         const probeBody = el("div", { class: "jjs-row jjs-row--end" });
         const probeResult = el("div");
         const selfCheck = details(this.t("settings.selfcheck.title"), [probeBody, probeResult], false);
-        probeBody.append(
-            button(this.t("settings.selfcheck.run"), () => {
-                void (async () => {
-                    clear(probeResult);
-                    probeResult.append(hint(this.t("settings.probe.running")));
+        const runButton = button(this.t("settings.selfcheck.run"), () => {
+            void (async () => {
+                runButton.disabled = true;
+                clear(probeResult);
+                probeResult.append(hint(this.t("settings.probe.running")));
+                try {
                     const probes = await this.deps.api.probeEndpoints();
                     clear(probeResult);
                     /*
@@ -561,9 +595,17 @@ export class SettingsPanel {
                         probeResult.append(hint(this.t("settings.probe.knownMissingNote", { n: expectedMissing })));
                     }
                     probeResult.append(this.buildProbeTable(probes));
-                })();
-            }),
-        );
+                } catch (error) {
+                    const message = error instanceof Error ? error.message : String(error);
+                    this.deps.logger.warn(`endpoint self-check failed: ${message}`);
+                    clear(probeResult);
+                    probeResult.append(hint(this.t("settings.fetch.failed", { msg: message.slice(0, 160) }), "jjs-hint jjs-hint--error"));
+                } finally {
+                    runButton.disabled = false;
+                }
+            })();
+        });
+        probeBody.append(runButton);
         probeResult.append(hint(this.t("settings.selfcheck.empty")));
         group.append(selfCheck);
 
@@ -595,9 +637,10 @@ export class SettingsPanel {
                 : expectedMissing
                   ? this.t("settings.probe.knownMissing")
                   : this.t("settings.probe.unreachable");
-            const line = el("div", { class: "jjs-row" }, [
+            const line = el("div", { class: "jjs-row jjs-probe-row" }, [
                 badge(label, tone),
                 el("span", { class: "jjs-mono", text: probe.name }),
+                el("span", { class: "jjs-mono jjs-probe-url", text: probe.url, title: probe.url }),
                 el("span", { class: "jjs-mono", text: this.t(`settings.probe.${probe.determinism}`) }),
                 el("span", { class: "jjs-mono", text: probe.observed ?? "" }),
             ]);

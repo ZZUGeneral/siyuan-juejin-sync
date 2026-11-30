@@ -2,7 +2,7 @@
   "name": "siyuan-juejin-sync",
   "author": "YHL",
   "url": "https://github.com/ZZUGeneral/siyuan-juejin-sync",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "minAppVersion": "3.8.5",
   "backends": [
     "windows",

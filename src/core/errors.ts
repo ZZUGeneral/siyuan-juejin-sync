@@ -111,7 +111,8 @@ export class SyncError extends Error {
 
 function stripUndefined(input: { endpoint?: string; elapsedMs?: number; httpStatus?: number }): SyncIssueRaw {
     const out: SyncIssueRaw = {};
-    if (input.endpoint !== undefined) {
+    // An empty endpoint is "no new information", not a value: never clobber one already attached.
+    if (input.endpoint !== undefined && input.endpoint !== "") {
         out.endpoint = input.endpoint;
     }
     if (input.elapsedMs !== undefined) {
@@ -159,6 +160,8 @@ export class ProxyError extends Error {
     readonly code: number;
     readonly body: string;
     readonly url: string;
+    /** Wall-clock time spent before the failure, when the proxy could measure it. */
+    readonly elapsedMs?: number;
 
     constructor(options: {
         reason: "transport" | "http";
@@ -166,6 +169,7 @@ export class ProxyError extends Error {
         code?: number;
         body?: string;
         url: string;
+        elapsedMs?: number;
     }) {
         super(`[juejin-sync][proxy] ${options.reason} ${options.status ?? options.code ?? ""} ${options.url}`);
         this.name = "ProxyError";
@@ -174,6 +178,7 @@ export class ProxyError extends Error {
         this.code = options.code ?? 0;
         this.body = options.body ?? "";
         this.url = options.url;
+        this.elapsedMs = options.elapsedMs;
     }
 }
 
@@ -233,13 +238,26 @@ export function mapProxyError(error: ProxyError): SyncError {
     if (parsed && typeof parsed.err_no === "number") {
         return mapJuejinErrNo(parsed.err_no, String(parsed.err_msg ?? ""), error.status);
     }
-    if (error.status === 401 || error.status === 403) {
-        return new SyncError(ErrorKind.AUTH_EXPIRED, { raw: { httpStatus: error.status, errMsg: error.body } });
+    const body = error.body ?? "";
+    // 401 is an explicit authentication challenge by HTTP semantics, so it is safe to call it
+    // an expired session even without a Juejin envelope.
+    if (error.status === 401) {
+        return new SyncError(ErrorKind.AUTH_EXPIRED, { raw: { httpStatus: error.status, errMsg: body } });
     }
-    if (error.status === 429) {
-        return new SyncError(ErrorKind.RISK_CONTROL, { raw: { httpStatus: error.status, errMsg: error.body } });
+    // A bare 403 is ambiguous: the WAF, risk control and an ImageX signature failure all answer
+    // 403 with a generic "Forbidden". Only call it an expired session when the body actually says
+    // so; otherwise surface it verbatim as UNKNOWN (D4) instead of misleading the user into
+    // re-entering a credential that may be perfectly valid.
+    if (error.status === 403 && /must\s+login|unauthor|not\s+login|login\s+first/i.test(body)) {
+        return new SyncError(ErrorKind.AUTH_EXPIRED, { raw: { httpStatus: error.status, errMsg: body } });
     }
-    return new SyncError(ErrorKind.NETWORK, { raw: { httpStatus: error.status, errMsg: error.body } });
+    if (error.status === 429 || UPSTREAM_RISK.test(body)) {
+        return new SyncError(ErrorKind.RISK_CONTROL, { raw: { httpStatus: error.status, errMsg: body } });
+    }
+    if (error.status === 403) {
+        return new SyncError(ErrorKind.UNKNOWN, { raw: { httpStatus: error.status, errMsg: body } });
+    }
+    return new SyncError(ErrorKind.NETWORK, { raw: { httpStatus: error.status, errMsg: body } });
 }
 
 /** Map a SiYuan kernel `/api/*` failure. */

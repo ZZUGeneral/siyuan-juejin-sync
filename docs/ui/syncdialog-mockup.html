@@ -434,7 +434,7 @@ body {
                             <div class="jjs-field__body">
                                 <textarea class="jjs-textarea" rows="4">这篇记录我把思源笔记里的文档同步到掘金草稿的全过程，包含图片转存、标签匹配以及失败重试的完整实现细节。</textarea>
                             </div>
-                            <div class="jjs-field__rule">50–100 字，不足或超出都无法同步</div>
+                            <div class="jjs-field__rule">50–100 字，越界时提交前自动调整</div>
                         </div>
                     </div>
 
@@ -553,7 +553,7 @@ body {
                             <div class="jjs-field__body">
                                 <textarea class="jjs-textarea" rows="4">这篇记录我把思源笔记里的文档同步到掘金草稿的全过程，包含图片转存、标签匹配以及失败重试的完整实现细节。</textarea>
                             </div>
-                            <div class="jjs-field__rule">50–100 字，不足或超出都无法同步</div>
+                            <div class="jjs-field__rule">50–100 字，越界时提交前自动调整</div>
                         </div>
                     </div>
 
@@ -668,7 +668,7 @@ body {
                             <div class="jjs-field__body">
                                 <textarea class="jjs-textarea" rows="4">这篇记录我把思源笔记里的文档同步到掘金草稿的全过程，包含图片转存、标签匹配以及失败重试的完整实现细节。</textarea>
                             </div>
-                            <div class="jjs-field__rule">50–100 字，不足或超出都无法同步</div>
+                            <div class="jjs-field__rule">50–100 字，越界时提交前自动调整</div>
                         </div>
                     </div>
 
@@ -745,7 +745,7 @@ body {
      D · 校验失败
      ============================================================ -->
 <section class="frame">
-    <div class="frame__label">D · 校验失败 <span>（摘要 32 字 + 未选标签：按钮禁用，原因就在按钮左边）</span></div>
+    <div class="frame__label">D · 校验失败 <span>（未选标签：按钮禁用，原因就在按钮左边；摘要 32 字仅警示不阻断）</span></div>
     <div class="dialog">
         <div class="dialog__bar">确认同步信息 <span class="dialog__x">×</span></div>
         <div class="dialog__body">
@@ -835,7 +835,7 @@ body {
                 </div>
 
                 <div class="jjs-syncdialog__foot">
-                    <div class="jjs-gate">无法同步：摘要建议 50–100 字（当前 32 字）</div>
+                    <div class="jjs-gate">无法同步：请至少选择一个标签</div>
                     <div class="jjs-row jjs-row--end">
                         <button class="jjs-button">取消</button>
                         <button class="jjs-button jjs-button--primary" disabled>开始同步</button>

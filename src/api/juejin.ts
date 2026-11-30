@@ -51,6 +51,10 @@ const IMAGEX_REGION = "cn-north-1";
 const IMAGEX_SERVICE = "imagex";
 /** Documented default taken from public reference implementations (§1.4). */
 const DEFAULT_UPLOAD_HOST = "tos-d-x-hl.snssdk.com";
+/** FR-01②: the credential connection test must answer within 5 s. */
+const PROBE_TIMEOUT_MS = 5000;
+/** ImageX `CommitImageUpload` transient gateway code — the only one worth a retry (§1.4④). */
+const IMAGEX_COMMIT_RETRY_CODE = "201007";
 
 const JUEJIN_API = "https://api.juejin.cn";
 
@@ -244,6 +248,7 @@ export class JuejinClient implements JuejinApi {
         url: string;
         body?: unknown;
         allowAnonymous?: boolean;
+        timeoutMs?: number;
     }): Promise<JuejinEnvelope<T>> {
         const cookie = await this.cookieHeader();
         if (!cookie && !options.allowAnonymous) {
@@ -258,8 +263,8 @@ export class JuejinClient implements JuejinApi {
         try {
             const response =
                 options.method === "GET"
-                    ? await this.proxy.getJson(options.url, headers)
-                    : await this.proxy.postJson(options.url, options.body ?? {}, headers);
+                    ? await this.proxy.getJson(options.url, headers, options.timeoutMs)
+                    : await this.proxy.postJson(options.url, options.body ?? {}, headers, options.timeoutMs);
             httpStatus = response.status;
             elapsedMs = response.elapsedMs;
             parsed = parseEnvelope<T>(response.body);
@@ -285,6 +290,7 @@ export class JuejinClient implements JuejinApi {
         url: string;
         body?: unknown;
         allowAnonymous?: boolean;
+        timeoutMs?: number;
     }): Promise<T> {
         const envelope = await this.callEnvelope<T>(options);
         return envelope.data as T;
@@ -297,17 +303,19 @@ export class JuejinClient implements JuejinApi {
      */
     async probeCredential(): Promise<CredentialProbe> {
         const startedAt = Date.now();
-        // "Nothing configured" is its own state: telling a first-time user that the credential
-        // "expired" is both wrong and confusing (they never had one).
-        const cookie = await this.cookieHeader();
-        if (!cookie) {
-            return { state: "not-configured", elapsedMs: Date.now() - startedAt };
-        }
         try {
+            // "Nothing configured" is its own state: telling a first-time user that the credential
+            // "expired" is both wrong and confusing (they never had one).
+            const cookie = await this.cookieHeader();
+            if (!cookie) {
+                return { state: "not-configured", elapsedMs: Date.now() - startedAt };
+            }
+            // FR-01②: the connection test must answer within 5 s, not the 30 s sync default.
             const user = await this.callData<{ user_name?: string; user_id?: string }>({
                 name: "user.get",
                 method: "GET",
                 url: ENDPOINTS.userGet,
+                timeoutMs: PROBE_TIMEOUT_MS,
             });
             const userName = String(user?.user_name ?? "");
             return {
@@ -611,8 +619,7 @@ export class JuejinClient implements JuejinApi {
     /* ---------------- images ---------------- */
 
     /** Step ①: STS credentials from `imagex/v2/gen_token`. */
-    private async imageToken(): Promise<ImagexToken> {
-        const uuid = this.uuid();
+    private async imageToken(uuid: string = this.uuid()): Promise<ImagexToken> {
         const url = `${ENDPOINTS.genToken}?aid=${AID}&uuid=${uuid}&client=web`;
         const data = await this.callData<{ token?: ImagexToken }>({
             name: "imagex.gen_token",
@@ -663,8 +670,10 @@ export class JuejinClient implements JuejinApi {
      * @returns The CDN URL to write into the article body.
      */
     async uploadImage(bytes: ArrayBuffer, mime: string, _filename: string): Promise<string> {
-        const token = await this.imageToken();
+        // One uuid for the whole chain: gen_token (①) and get_img_url (⑤) must agree, otherwise
+        // the CDN lookup is keyed to a different device id than the one that minted the STS token.
         const uuid = this.uuid();
+        const token = await this.imageToken(uuid);
 
         // ② ApplyImageUpload
         const apply = (await this.imagexSigned(
@@ -767,7 +776,13 @@ export class JuejinClient implements JuejinApi {
         if (first?.Result?.Results?.[0]?.UriStatus === 2000) {
             return first;
         }
-        this.logger.warn(`imagex.commit not committed, retrying once: ${describeImagexError(first) ?? ""}`);
+        // Only the transient `201007 bad gateway` is worth a retry (§1.4④); any other failure is
+        // deterministic and retrying it would just double the load and mask the real error.
+        const code = first?.ResponseMetadata?.Error?.Code ?? "";
+        if (code !== IMAGEX_COMMIT_RETRY_CODE) {
+            return first;
+        }
+        this.logger.warn(`imagex.commit transient ${code}, retrying once: ${describeImagexError(first) ?? ""}`);
         // One retry only, and only with a *fresh* token: the STS credentials are short lived.
         const refreshed = await this.imageToken();
         return (await this.imagexSigned("imagex.commit(retry)", query, refreshed)) as ImagexCommitResult;
@@ -969,7 +984,7 @@ function attachContext(error: unknown, endpoint: string): SyncError {
         return error.withContext({ endpoint });
     }
     if (error instanceof ProxyError) {
-        return mapProxyError(error).withContext({ endpoint, httpStatus: error.status || undefined });
+        return mapProxyError(error).withContext({ endpoint, httpStatus: error.status || undefined, elapsedMs: error.elapsedMs });
     }
     const message = error instanceof Error ? error.message : String(error);
     return new SyncError(ErrorKind.UNKNOWN, { raw: { endpoint, errMsg: message } });

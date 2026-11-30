@@ -54,7 +54,7 @@
 │ │ 摘要                                                    62/100   │ │  │ ZONE 3
 │ │ [ 这篇记录我把思源笔记里的文档同步到掘金草稿的全过程… ]          │ │  │ 录入卡 ×2
 │ │ [ （textarea 4 行）                                     ]        │ │  │ （可滚动）
-│ │ 50–100 字，不足或超出都无法同步                                  │ │  │
+│ │ 50–100 字，越界时提交前自动调整                                  │ │  │
 │ └──────────────────────────────────────────────────────────────────┘ │  │
 │ ┌─ 分类与标签 ─────────────────────────────────────────────────────┐ │  │
 │ │ 分类                                                             │ │  │
@@ -157,7 +157,7 @@
 
 - 标题 `input`、摘要 `textarea`、分类 `select` 统一 13px / 行高 1.5（textarea 1.65），内边距 6px 9px，圆角 `--b3-border-radius`，底色 `--b3-theme-surface`，边框 1px `--b3-border-color`。
 - **摘要 textarea 不再用等宽字体**（现状 `--b3-font-family-code`）：等宽 + 12px 是「调试面板」观感的主要来源之一，摘要不是代码。
-- 摘要字段的规则行与错误行**共用同一槽位**（`.jjs-field__rule`）：合规时显示 `sync.dialog.briefRule`，越界时同一行**就地**换成 `err.brief.range` 并转错误色 —— 不新增一行，因此不会推挤布局、也不会出现「规则 + 错误」两行重复。
+- 摘要字段的规则行与提示行**共用同一槽位**（`.jjs-field__rule`）：合规时显示 `sync.dialog.briefRule`，越界时同一行**就地**换成 `sync.dialog.briefAdjust`（含当前字数）并转**警示色**（`.jjs-field__rule--warn`）—— 不新增一行，因此不会推挤布局、也不会出现「规则 + 错误」两行重复。**摘要越界只警示、不阻断**（架构 A1 / D4）：主按钮保持可用，提交前由 `fitBrief` 自动按码点收敛到安全带。
 
 **禁用做法（会被评审打回）**
 
@@ -195,7 +195,7 @@
 | ② | **更新已有草稿** | 意图条 tone=`ok`（`--b3-card-success-color`）；徽章 `草稿已同步` ok；`__meta` 追加「上次同步 2 天前」；若 `status==="draft"` 额外加一条 `.jjs-notice--quiet` 提示（见下） | 结论 `sync.dialog.intent.update`；徽章 `plugin.banner.draft`；时间复用 `sync.dock.meta.last`；提示 `sync.hint.maybePublished` |
 | ③ | **内容未变化** | 意图条 tone=`muted`（`--b3-theme-on-surface-variant` 左条，结论句同样用中性色）；结论句用中性色；主按钮文案不变但下方门禁行可选提示「内容未变化」；**不加任何红色** | 结论 `sync.dialog.intent.skip` |
 | ④ | **发布模式** | 意图条 tone=`warn`（`--b3-card-warning-color`）；结论句 `sync.dialog.intent.publish`；**ZONE 2 警示卡出现**：警告底、粗体标题、正文一行；主按钮文案改为「立即发布」，保持 primary；按钮点击后仍走 FR-13 二次确认（行为不变） | 警示标题 `sync.dialog.publishTitle`；正文 `settings.mode.publishWarn`；结论 `sync.dialog.intent.publish`；按钮 `sync.dialog.confirmPublish` |
-| ⑤ | **校验失败** | ① 页脚左侧出现 `.jjs-gate`（错误色 + `!` 圆点，文案 = `sync.dialog.blockedBy` 包住 `validate()` 返回的第一处原因）；② 主按钮 `disabled`（`--b3-theme-surface-lighter` 底 + 弱化文字 + `cursor:not-allowed`）；③ **所有当前非法的字段**加 `.jjs-field--invalid`（仅给字段内部直接子控件加 1px `--b3-card-error-color` 边框，不加第二套文字）；④ 摘要越界时同一槽位的规则行就地转红并换成 `err.brief.range`，计数器同时转红；⑤ 标签为空时 chips 行内就地显示 `sync.dialog.needTag`。**门禁行与字段内文案复用同一个 key，不允许两套说法** | 前缀 `sync.dialog.blockedBy`；原因复用 `sync.dialog.needTitle` / `err.brief.range` / `sync.dialog.needCategory` / `sync.dialog.needTag` |
+| ⑤ | **校验失败** | ① 页脚左侧出现 `.jjs-gate`（错误色 + `!` 圆点，文案 = `sync.dialog.blockedBy` 包住 `validate()` 返回的第一处原因）；② 主按钮 `disabled`（`--b3-theme-surface-lighter` 底 + 弱化文字 + `cursor:not-allowed`）；③ **所有当前非法的字段**加 `.jjs-field--invalid`（仅给字段内部直接子控件加 1px `--b3-card-error-color` 边框，不加第二套文字）；④ 标签为空时 chips 行内就地显示 `sync.dialog.needTag`。**门禁行与字段内文案复用同一个 key，不允许两套说法**。**摘要越界不属于校验失败**：它只把规则行转警示色（`sync.dialog.briefAdjust`），主按钮不禁用（架构 A1）。 | 前缀 `sync.dialog.blockedBy`；原因复用 `sync.dialog.needTitle` / `sync.dialog.needCategory` / `sync.dialog.needTag` |
 | ⑥ | **分类/标签为空** | 不画空 select / 空列表，改为**字段级空态**：字段标签保持，控件位置放一行 warn 文字 + 一个可执行动作。分类空 → 提示去设置页；标签空 → 提示点「同步标签」或导入文章链接（同步标签按钮此时**在空态行内可见**，不只藏在折叠区） | 分类 `settings.category.empty`；标签 `settings.tag.empty` + `sync.dialog.tagImportHint` |
 | ⑦ | **标签刷新中 / 成功 / 失败** | 三段式状态行，位于折叠区「找不到需要的标签？」内、按钮右侧（12px）：刷新中 = 中性 + 按钮 disabled；成功 = 中性色文字（可加 `--b3-card-success-color` 前缀小圆点，非必需）；失败 = 错误色，取前 160 字符。**不新增 Toast，不改按钮尺寸**（避免布局跳动：给状态行预留 `min-height: 18px`） | `sync.dialog.tagRefreshing` / `sync.dialog.tagRefreshed` / `sync.dialog.tagRefreshFailed` |
 | ⑧ | **标签搜索中 / 无匹配 / 搜索失败** | 建议列表内的一行 `.jjs-suggestions__note`（保留现有三态逻辑）：搜索中 = 中性 + 「搜索中…」；无匹配 = 中性 + 「没有匹配的标签」；搜索失败 = 错误色 + 「标签搜索失败，请稍后重试」。**三态都必须出现文字**，不允许空白框 | `settings.tag.searching` / `settings.tag.noMatch` / `settings.tag.searchFailed` |
@@ -287,7 +287,8 @@
 | 4 | `sync.dialog.intent.publish` | 本次会直接公开发布 | This will publish publicly, right now |
 | 5 | `sync.dialog.intent.blocked` | 本次同步已中止，不会提交 | Aborted — nothing will be submitted |
 | 6 | `sync.dialog.publishTitle` | 发布会立即公开到掘金 | Publishing goes public on Juejin immediately |
-| 7 | `sync.dialog.briefRule` | 50–100 字，不足或超出都无法同步 | 50–100 characters; sync stays disabled outside that range |
+| 7 | `sync.dialog.briefRule` | 50–100 字，越界时提交前自动调整 | 50–100 characters; adjusted automatically before submit if out of range |
+| 7b | `sync.dialog.briefAdjust` | 摘要 ${n} 字，不在 50–100 范围内，提交时将自动调整 | Excerpt is ${n} characters, outside 50–100; it will be adjusted automatically on submit |
 | 8 | `sync.dialog.diagnostics` | 同步说明（${n}） | Sync details (${n}) |
 | 9 | `sync.dialog.tagTools` | 找不到需要的标签？ | Can't find the tag you need? |
 | 10 | `sync.dialog.confirmPublish` | 立即发布 | Publish now |
@@ -295,7 +296,7 @@
 | 12 | `sync.dialog.tagRemove` | 移除标签 | Remove tag |
 | 13 | `settings.tag.unnamed` | 未命名标签（建议重新拉取） | Unnamed tag (fetch again to fix) |
 
-**复用（不新增）**：`sync.dialog.title / docTitle / brief / briefCounter / category / tags / confirm / cancel / needTitle / needCategory / needTag / tagRefresh / tagRefreshing / tagRefreshed / tagRefreshFailed / tagImportHint / tagImportPlaceholder / tagImportAction / tagImporting / tagImported / tagImportEmpty / tagImportInvalid / tagImportFailed / images`、`sync.action.*`、`plugin.banner.*`、`settings.mode.publishWarn / draft`、`settings.category.empty`、`settings.tag.empty / search / searching / noMatch / searchFailed / selected / staleNames`、`sync.hint.maybePublished`、`sync.result.degraded`、`sync.dock.meta.last`、`err.brief.range`。
+**复用（不新增）**：`sync.dialog.title / docTitle / brief / briefCounter / category / tags / confirm / cancel / needTitle / needCategory / needTag / tagRefresh / tagRefreshing / tagRefreshed / tagRefreshFailed / tagImportHint / tagImportPlaceholder / tagImportAction / tagImporting / tagImported / tagImportEmpty / tagImportInvalid / tagImportFailed / images`、`sync.action.*`、`plugin.banner.*`、`settings.mode.publishWarn / draft`、`settings.category.empty`、`settings.tag.empty / search / searching / noMatch / searchFailed / selected / staleNames`、`sync.hint.maybePublished`、`sync.result.degraded`、`sync.dock.meta.last`、`sync.dialog.briefAdjust`。
 
 **可能变为未使用**：`sync.dialog.mode`（「同步模式」标签）、`sync.dialog.tagPool`（若池大小收进折叠区）。实现时先保留 key（删 key 需同步两个 bundle + 测试）。
 
@@ -318,7 +319,8 @@
 | `.jjs-notice__body` | 提示卡正文：12px / 400 / 行高 1.5 / 允许折行（`overflow-wrap:anywhere`） |
 | `.jjs-status__notebook` | 意图条右上角的所属笔记本：12px / `--b3-theme-on-surface-variant` / opacity .8；窄屏时允许折行到标题下方（`flex-wrap`） |
 | `.jjs-field__rule` | 摘要字段的常驻规则/错误槽位：12px / 行高 1.5 / `--b3-theme-on-surface-variant` / opacity .75；`margin-top: -4px` 让行距回到 4px 刻度 |
-| `.jjs-field__rule--error` | 越界态：`--b3-card-error-color`、opacity 1、字重 500。与 `.jjs-field__rule` 同一节点切换，不新增 DOM 行 |
+| `.jjs-field__rule--error` | （保留备用）错误态：`--b3-card-error-color`、opacity 1、字重 500。与 `.jjs-field__rule` 同一节点切换，不新增 DOM 行 |
+| `.jjs-field__rule--warn` | 摘要越界态：`--b3-card-warning-color`、opacity 1、字重 500。与 `.jjs-field__rule` 同一节点切换；**只警示不阻断**（架构 A1），主按钮保持可用 |
 | `.jjs-field--invalid` | 字段错误强调：作用于 `.jjs-field`，**只给 `.jjs-field__body` 的直接子控件**（`.jjs-input/.jjs-textarea/.jjs-select`）加 `--b3-card-error-color` 边框。**绝不**用后代选择器——否则标签选择器内部的搜索框会被标红，看起来像「搜索框填错了」。**所有非法字段都标**（让用户一次看全要改哪些），文字原因只出现在 `.jjs-gate`（第一处）、摘要规则槽、以及标签为空时的 chips 行 |
 | `.jjs-gate` | 页脚门禁原因行：12px/500，`--b3-card-error-color`，`flex:1 1 auto; min-width:0`，`display:flex; gap:6px; align-items:flex-start` |
 | `.jjs-gate::before` | CSS 画的 `!` 标记：14×14 圆、`--b3-card-error-background` 底、错误色字、`flex:0 0 auto`、`font-size:11px; line-height:14px; text-align:center` |

@@ -57,7 +57,7 @@ export type CredentialSource = "vault" | "plugin-storage";
 export interface JuejinCredential {
     /** Value of the `sessionid_ss` (or `sessionid`) cookie. Never logged in clear text. */
     sessionId: string;
-    /** ISO 8601 UTC. */
+    /** ISO 8601 UTC when stored by the plugin; empty string for a vault secret (save time unknown). */
     savedAt: string;
     /**
      * Where the value came from. Drives the exact A7 wording in the UI:
@@ -365,6 +365,11 @@ export interface ImportRequest {
     notebook: string;
     path: string;
     overwrite: boolean;
+    /**
+     * FR-27 ②: the user explicitly chose "save as a new document" on the duplicate prompt.
+     * Creates a fresh document (with a de-duplicated path) instead of touching the existing one.
+     */
+    saveAs?: boolean;
 }
 
 export interface ImportResult {

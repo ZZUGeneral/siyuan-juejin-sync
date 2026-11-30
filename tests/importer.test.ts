@@ -315,3 +315,53 @@ describe("Importer.import · end to end with fakes", () => {
         });
     });
 });
+
+describe("parseArticleId · no loose substring grabbing (review fix)", () => {
+    const { importer } = makeImporter();
+
+    it.each([
+        "发布于 7000000000000000001 的文章",
+        "2026-11-25T7000000000000000001Z",
+        "see 7000000000000000001.",
+        "https://example.com/?id=7000000000000000001",
+    ])("refuses to extract an id embedded in unrelated text: %s", (input) => {
+        expect(importer.parseArticleId(input)).toBe("");
+    });
+
+    it.each([
+        ["1234567890", "1234567890"],
+        ["https://juejin.cn/post/1234567890", "1234567890"],
+    ])("accepts a shorter (10-digit) article id: %s", (input, expected) => {
+        expect(importer.parseArticleId(input)).toBe(expected);
+    });
+});
+
+describe("import · save-as and overwrite fallback (review fixes)", () => {
+    it("save-as creates a new document even when one already exists (FR-27 ②)", async () => {
+        const harness = makeImporter({ existing: "old-doc-id" });
+
+        const result = await harness.importer.import({ ...REQUEST, saveAs: true });
+
+        expect(result.ok).toBe(true);
+        expect(harness.kernel.createDocWithMd).toHaveBeenCalledTimes(1);
+        // The new document is bound as imported, with no forward binding left behind (FR-28).
+        const patch = harness.binding.write.mock.calls[0][1] as Record<string, unknown>;
+        expect(patch.status).toBe("imported");
+        expect(patch.draftId).toBe("");
+        expect(patch.articleId).toBe("");
+    });
+
+    it("warns when an in-place overwrite fails and a new document is created instead", async () => {
+        const harness = makeImporter({ existing: "old-doc-id" });
+        (harness.importer as unknown as { deps: { replaceDocContent: ReturnType<typeof vi.fn> } }).deps.replaceDocContent =
+            vi.fn(async () => {
+                throw new Error("replace denied");
+            });
+
+        const result = await harness.importer.import({ ...REQUEST, overwrite: true });
+
+        expect(result.ok).toBe(true);
+        expect(result.warnings).toContain("import.warn.overwriteFallback");
+        expect(harness.kernel.createDocWithMd).toHaveBeenCalledTimes(1);
+    });
+});

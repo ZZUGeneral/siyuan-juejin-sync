@@ -39,6 +39,8 @@ export interface ResultPanelDeps {
 
 export class ResultPanel {
     private readonly deps: ResultPanelDeps;
+    /** The dialog opened by {@link open}; replaced (and destroyed) on the next open. */
+    private lastDialog: Dialog | null = null;
 
     constructor(deps: ResultPanelDeps) {
         this.deps = deps;
@@ -50,16 +52,25 @@ export class ResultPanel {
 
     /** Show the result in a modal dialog (used right after a sync finishes). */
     open(result: SyncResult): Dialog {
+        // Never stack result dialogs: the previous one is stale the moment a new run finishes.
+        this.lastDialog?.destroy();
         const dialog = new Dialog({
             title: this.t("sync.result.title"),
             content: '<div class="jjs-root jjs-resultdialog"></div>',
             width: "min(680px, 94vw)",
         });
+        this.lastDialog = dialog;
         const root = dialog.element.querySelector(".jjs-resultdialog");
         if (root instanceof HTMLElement) {
             this.render(root, result, () => dialog.destroy());
         }
         return dialog;
+    }
+
+    /** Release any open dialog (plugin onunload). */
+    dispose(): void {
+        this.lastDialog?.destroy();
+        this.lastDialog = null;
     }
 
     /**
@@ -202,9 +213,18 @@ export class ResultPanel {
             const retry = button(this.t("sync.retry.failedImages"), () => {
                 void (async () => {
                     retry.disabled = true;
-                    const next = await this.deps.engine.retryFailedImages(result.docId);
-                    this.deps.logger.info(`retry finished ok=${next.ok} failed=${next.imageFailed.length}`);
-                    this.render(host, next, onClose);
+                    try {
+                        const next = await this.deps.engine.retryFailedImages(result.docId);
+                        this.deps.logger.info(`retry finished ok=${next.ok} failed=${next.imageFailed.length}`);
+                        this.render(host, next, onClose);
+                    } catch (error) {
+                        // An unexpected throw must not leave the button dead or the promise
+                        // unhandled; surface the failure and let the user try again.
+                        const message = error instanceof Error ? error.message : String(error);
+                        this.deps.logger.warn(`retry failed: ${message}`);
+                        retry.disabled = false;
+                        host.append(hint(this.t("err.unknown", { msg: message.slice(0, 160) }), "jjs-hint jjs-hint--error"));
+                    }
                 })();
             });
             buttons.push(retry);

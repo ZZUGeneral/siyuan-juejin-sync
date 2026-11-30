@@ -279,7 +279,7 @@ export interface ChipInputOptions {
  * Ids are internals: they are matched on and submitted, but never rendered. A tag whose cached
  * name is missing shows `labels.unknown` with `.jjs-tag-unnamed` and stays selectable.
  */
-export function chipInput(options: ChipInputOptions): { root: HTMLElement; getSelected: () => string[] } {
+export function chipInput(options: ChipInputOptions): { root: HTMLElement; getSelected: () => string[]; dispose: () => void } {
     let selected = [...options.selected];
     const maxSuggestions = options.maxSuggestions ?? 60;
 
@@ -381,15 +381,23 @@ export function chipInput(options: ChipInputOptions): { root: HTMLElement; getSe
         clear(chips);
         selected.forEach((id) => {
             const info = describe(nameOf(id), id);
+            const removeTag = (): void => {
+                selected = selected.filter((item) => item !== id);
+                renderChips();
+                renderSuggestions();
+                options.onChange([...selected]);
+            };
             const remove = el("span", {
                 class: "jjs-chip__x",
                 text: "×",
                 on: {
-                    click: () => {
-                        selected = selected.filter((item) => item !== id);
-                        renderChips();
-                        renderSuggestions();
-                        options.onChange([...selected]);
+                    click: removeTag,
+                    // Keyboard parity with the click affordance (role=button must be operable).
+                    keydown: (event: KeyboardEvent) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            removeTag();
+                        }
                     },
                 },
             });
@@ -398,6 +406,7 @@ export function chipInput(options: ChipInputOptions): { root: HTMLElement; getSe
                 remove.title = removeLabel;
                 remove.setAttribute("aria-label", removeLabel);
                 remove.setAttribute("role", "button");
+                remove.setAttribute("tabindex", "0");
             }
             chips.append(
                 el("span", { class: `jjs-chip${info.unnamed ? " jjs-tag-unnamed" : ""}` }, [
@@ -453,7 +462,18 @@ export function chipInput(options: ChipInputOptions): { root: HTMLElement; getSe
     renderSuggestions();
 
     const root = el("div", { class: "jjs-chipinput" }, [chips, counter, search, suggestions]);
-    return { root, getSelected: () => [...selected] };
+    return {
+        root,
+        getSelected: () => [...selected],
+        // Cancel any pending debounced search so a remounted picker never fires a stale query.
+        dispose: () => {
+            sequence += 1;
+            if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+            }
+        },
+    };
 }
 
 export type BadgeTone = "info" | "ok" | "warn" | "error" | "muted";

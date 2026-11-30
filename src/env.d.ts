@@ -19,9 +19,4 @@ declare module "*.css" {
     export default css;
 }
 
-declare global {
-    /** Set by `vite.config.ts` (`define`) — kept for boot logs. */
-    const __JUEJIN_SYNC_VERSION__: string | undefined;
-}
-
 export {};

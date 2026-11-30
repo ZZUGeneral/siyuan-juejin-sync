@@ -217,6 +217,11 @@ export default class JuejinSyncPlugin extends Plugin {
         this.eventBus.off("switch-protyle", this.onSwitchProtyle);
         this.dockPanel?.dispose();
         this.dockPanel = null;
+        // Tear down every dialog surface so no detached DOM, listener or pending timer survives.
+        this.syncDialog?.dispose();
+        this.settingsPanel?.dispose();
+        this.resultPanel?.dispose();
+        this.importPanel?.dispose();
         this.logger.info("plugin unloaded");
     }
 
@@ -309,13 +314,17 @@ export default class JuejinSyncPlugin extends Plugin {
                 void this.syncDoc(docId);
             },
         });
-        event.detail.menu.addItem({
-            icon: IDS.ICON,
-            label: this.t("plugin.menuImport"),
-            click: () => {
-                this.openImport();
-            },
-        });
+        // FR-21①: the import entry is opt-in. Without this guard the menu item leaks even
+        // when `enableReverseImport` is false (the command and the dock tab already check it).
+        if (this.enableReverseImport) {
+            event.detail.menu.addItem({
+                icon: IDS.ICON,
+                label: this.t("plugin.menuImport"),
+                click: () => {
+                    this.openImport();
+                },
+            });
+        }
     };
 
     /**
@@ -384,6 +393,10 @@ export default class JuejinSyncPlugin extends Plugin {
      * (first run, dock hidden). Mobile has no dock at all, hence the explicit message.
      */
     private openImport(): void {
+        // Defense in depth: every entry point (menu, command, dock) must respect the opt-in.
+        if (!this.enableReverseImport) {
+            return;
+        }
         if (getFrontend() === "mobile") {
             showMessage(this.t("plugin.mobileUnsupported"), 4000, "info");
             return;

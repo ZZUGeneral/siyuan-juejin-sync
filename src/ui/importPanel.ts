@@ -42,6 +42,8 @@ export interface ImportPanelDeps {
 
 export class ImportPanel {
     private readonly deps: ImportPanelDeps;
+    /** Mount generation: an older async render must not append into a re-mounted host. */
+    private mountSeq = 0;
 
     constructor(deps: ImportPanelDeps) {
         this.deps = deps;
@@ -55,13 +57,22 @@ export class ImportPanel {
     mount(host: HTMLElement): void {
         clear(host);
         host.className = "jjs-root";
-        void this.render(host);
+        this.mountSeq += 1;
+        void this.render(host, this.mountSeq);
+    }
+
+    /** Invalidate any in-flight render on plugin unload (the dock host is torn down separately). */
+    dispose(): void {
+        this.mountSeq += 1;
     }
 
     /* ---------------- form ---------------- */
 
-    private async render(host: HTMLElement): Promise<void> {
+    private async render(host: HTMLElement, seq: number): Promise<void> {
         const settings = await this.deps.settings.load();
+        if (seq !== this.mountSeq) {
+            return;
+        }
         if (!settings.enableReverseImport) {
             host.append(hint(this.t("import.tab.disabled"), "jjs-hint jjs-hint--warn"));
             return;
@@ -70,6 +81,9 @@ export class ImportPanel {
         host.append(el("div", { class: "jjs-group__title", text: this.t("import.tab.title") }));
 
         const notebooks = await this.listNotebooks();
+        if (seq !== this.mountSeq) {
+            return;
+        }
         let articleId = "";
         let preview: JuejinArticlePreview | null = null;
         let notebookId = settings.reverseImportNotebook || notebooks[0]?.id || "";
@@ -162,7 +176,7 @@ export class ImportPanel {
                 void (async () => {
                     if (!preview) {
                         statusLine.className = "jjs-hint jjs-hint--error";
-                        statusLine.textContent = this.t("import.fetch.button");
+                        statusLine.textContent = this.t("import.err.noPreview");
                         return;
                     }
                     if (notebookId.length === 0) {
@@ -170,28 +184,44 @@ export class ImportPanel {
                         statusLine.textContent = this.t("import.err.noNotebook");
                         return;
                     }
-                    let overwriteNow = overwrite;
-                    const existing = await this.deps.importer.findExisting(articleId);
-                    if (existing && !overwriteNow) {
-                        const accepted = await this.askOverwrite(existing);
-                        if (!accepted) {
-                            return;
-                        }
-                        overwriteNow = true;
-                    }
                     confirmButton.disabled = true;
-                    statusLine.className = "jjs-hint";
-                    statusLine.textContent = this.t("common.loading");
-                    const result = await this.deps.importer.import({
-                        articleId,
-                        notebook: notebookId,
-                        path: pathTemplate,
-                        overwrite: overwriteNow,
-                    });
-                    confirmButton.disabled = false;
-                    statusLine.textContent = "";
-                    this.renderResult(resultHolder, result);
-                    this.deps.onImported?.(result);
+                    try {
+                        let overwriteNow = overwrite;
+                        let saveAsNow = false;
+                        const existing = await this.deps.importer.findExisting(articleId);
+                        if (existing && !overwriteNow) {
+                            // FR-27 ②: three explicit choices — overwrite, save as new, cancel.
+                            const choice = await this.askDuplicate(existing);
+                            if (choice === "cancel") {
+                                return;
+                            }
+                            overwriteNow = choice === "overwrite";
+                            saveAsNow = choice === "saveAs";
+                        }
+                        statusLine.className = "jjs-hint";
+                        statusLine.textContent = this.t("common.loading");
+                        const result = await this.deps.importer.import({
+                            articleId,
+                            notebook: notebookId,
+                            path: pathTemplate,
+                            overwrite: overwriteNow,
+                            saveAs: saveAsNow,
+                        });
+                        statusLine.textContent = "";
+                        this.renderResult(resultHolder, result);
+                        this.deps.onImported?.(result);
+                        // FR-26 ②: land the user in the imported document, not on a button.
+                        if (result.ok && result.docId) {
+                            this.deps.kernel.openDoc(result.docId);
+                        }
+                    } catch (error) {
+                        const message = error instanceof Error ? error.message : String(error);
+                        this.deps.logger.warn(`import failed: ${message}`);
+                        statusLine.className = "jjs-hint jjs-hint--error";
+                        statusLine.textContent = this.t("import.result.failed", { msg: message.slice(0, 160) });
+                    } finally {
+                        confirmButton.disabled = false;
+                    }
                 })();
             },
             { kind: "primary" },
@@ -266,11 +296,11 @@ export class ImportPanel {
         }
     }
 
-    /** Ask before touching an existing document. */
-    private askOverwrite(docId: string): Promise<boolean> {
-        return new Promise<boolean>((resolve) => {
+    /** Ask before touching an existing document: overwrite / save as new / cancel (FR-27). */
+    private askDuplicate(docId: string): Promise<"overwrite" | "saveAs" | "cancel"> {
+        return new Promise<"overwrite" | "saveAs" | "cancel">((resolve) => {
             let settled = false;
-            const finish = (value: boolean): void => {
+            const finish = (value: "overwrite" | "saveAs" | "cancel"): void => {
                 if (settled) {
                     return;
                 }
@@ -280,9 +310,11 @@ export class ImportPanel {
             confirmDialog(
                 this.t("import.duplicated.title"),
                 this.t("import.duplicated.text", { docId }),
-                () => finish(true),
-                () => finish(false),
-                true,
+                () => finish("overwrite"),
+                () => finish("cancel"),
+                false,
+                { label: this.t("import.duplicated.saveAs"), callback: () => finish("saveAs") },
+                this.t("import.duplicated.overwrite"),
             );
         });
     }

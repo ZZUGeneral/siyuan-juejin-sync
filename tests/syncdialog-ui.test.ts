@@ -140,3 +140,25 @@ describe("文案 · 新增 key 中英对称且占位符一致", () => {
         expect(missing).toEqual([]);
     });
 });
+
+describe("摘要越界 · 警示但永不阻断（架构 A1 / D4，review H2）", () => {
+    it("validate() 只对标题/分类/标签设门禁，不再校验摘要区间", () => {
+        const start = dialogSource.indexOf("private validate(");
+        const end = dialogSource.indexOf("/* ---------------- second confirmation");
+        const body = dialogSource.slice(start, end);
+        expect(body).toContain("needTitle");
+        expect(body).toContain("needCategory");
+        expect(body).toContain("needTag");
+        // 摘要不在门禁里：越界由引擎 fitBrief 在提交前自动调整，而不是禁用按钮。
+        expect(body).not.toMatch(/brief/i);
+        expect(dialogSource).not.toContain("err.brief.range");
+    });
+
+    it("越界文案走「自动调整」而非「无法同步」，并以 warn 类呈现", () => {
+        expect(dialogSource).toContain("sync.dialog.briefAdjust");
+        expect(zh["sync.dialog.briefRule"]).toContain("自动调整");
+        expect(en["sync.dialog.briefRule"].toLowerCase()).toContain("adjusted automatically");
+        expect(zh["sync.dialog.briefRule"]).not.toContain("无法同步");
+        expect(stylesSource).toContain(".jjs-field__rule--warn");
+    });
+});

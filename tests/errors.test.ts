@@ -123,10 +123,23 @@ describe("mapProxyError · transport vs HTTP", () => {
         expect(issue.i18nKey).toBe("image.err.tooLarge");
     });
 
-    it("maps a bare HTTP 403 to AUTH_EXPIRED", () => {
+    it("surfaces a signal-less bare HTTP 403 as UNKNOWN, not a guessed expired session (D4)", () => {
         const issue = mapProxyError(new ProxyError({ reason: "http", url: "https://api.juejin.cn/x", status: 403, body: "<html>Forbidden</html>" }));
+        expect(issue.kind).toBe(ErrorKind.UNKNOWN);
+        expect(issue.raw.httpStatus).toBe(403);
+        expect(issue.raw.errMsg).toBe("<html>Forbidden</html>");
+    });
+
+    it("still calls a bare 403 an expired session when the body says login", () => {
+        const issue = mapProxyError(new ProxyError({ reason: "http", url: "https://api.juejin.cn/x", status: 403, body: "must login" }));
         expect(issue.kind).toBe(ErrorKind.AUTH_EXPIRED);
         expect(issue.raw.httpStatus).toBe(403);
+    });
+
+    it("maps a bare HTTP 401 to AUTH_EXPIRED (explicit authentication challenge)", () => {
+        const issue = mapProxyError(new ProxyError({ reason: "http", url: "https://api.juejin.cn/x", status: 401, body: "" }));
+        expect(issue.kind).toBe(ErrorKind.AUTH_EXPIRED);
+        expect(issue.raw.httpStatus).toBe(401);
     });
 
     it("prefers the Juejin envelope when a 4xx still carries one", () => {
@@ -240,7 +253,8 @@ describe("HttpProxy · kernel contract quirks (§1.3)", () => {
         const error = await proxy.getJson("https://api.juejin.cn/x").catch((thrown: unknown) => thrown);
         expect(error).toBeInstanceOf(ProxyError);
         expect((error as ProxyError).reason).toBe("http");
-        expect(mapProxyError(error as ProxyError).kind).toBe(ErrorKind.AUTH_EXPIRED);
+        // A generic "Forbidden" carries no auth signal, so it is surfaced verbatim (D4).
+        expect(mapProxyError(error as ProxyError).kind).toBe(ErrorKind.UNKNOWN);
     });
 
     it("returns the parsed status/body on success", async () => {

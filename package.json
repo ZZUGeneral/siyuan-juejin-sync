@@ -1,6 +1,6 @@
 {
   "name": "siyuan-juejin-sync",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "SiYuan Note ⇄ Juejin sync plugin (unofficial private API)",
   "type": "module",
   "license": "MIT",
