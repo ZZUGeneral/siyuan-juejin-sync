@@ -237,12 +237,16 @@ describe("HttpProxy · kernel contract quirks (§1.3)", () => {
     });
 
     it("turns a kernel code!=0 into a transport ProxyError (which maps to NETWORK)", async () => {
-        post.mockResolvedValueOnce({ code: 1, msg: "connect timeout" });
+        // getJson runs on the read lane, so a transport failure is retried once (§13 ⑩) — both
+        // attempts must fail for the error to surface. Persistent transport errors still map
+        // to NETWORK, only one round trip later.
+        post.mockResolvedValue({ code: 1, msg: "connect timeout" });
         const proxy = new HttpProxy({ logger: silentLogger });
 
         const error = await proxy.getJson("https://api.juejin.cn/x").catch((thrown: unknown) => thrown);
         expect(error).toBeInstanceOf(ProxyError);
         expect(error).toMatchObject({ reason: "transport", code: 1, body: "connect timeout" });
+        expect(post).toHaveBeenCalledTimes(2);
         expect(mapProxyError(error as ProxyError).kind).toBe(ErrorKind.NETWORK);
     });
 

@@ -19,6 +19,7 @@ import { BindingService } from "./core/binding";
 import { createI18n, textOf } from "./core/i18n";
 import { Importer } from "./core/importer";
 import { ImagePipeline } from "./core/images";
+import { SettingsImageCache } from "./core/imageCache";
 import { createLogger, type Logger } from "./core/logger";
 import { rankRecentDocs } from "./core/recentDocs";
 import { SettingsService } from "./core/settings";
@@ -30,6 +31,7 @@ import { ImportPanel } from "./ui/importPanel";
 import { ResultPanel } from "./ui/resultPanel";
 import { SettingsPanel } from "./ui/settingsPanel";
 import { SyncDialog } from "./ui/syncDialog";
+import { BatchDialog } from "./ui/batchDialog";
 
 /** Indirection that lets us forward state changes through the untyped custom event name. */
 interface EventEmitterLike {
@@ -52,6 +54,7 @@ const ICON_SVG = `<symbol id="iconJuejinSync" viewBox="0 0 32 32">
 export default class JuejinSyncPlugin extends Plugin {
     private logger!: Logger;
     private settings!: SettingsService;
+    private imageCache!: SettingsImageCache;
     private kernelClient!: KernelClient;
     private proxy!: HttpProxy;
     private api!: JuejinClient;
@@ -63,6 +66,7 @@ export default class JuejinSyncPlugin extends Plugin {
 
     private settingsPanel!: SettingsPanel;
     private syncDialog!: SyncDialog;
+    private batchDialog!: BatchDialog;
     private resultPanel!: ResultPanel;
     private importPanel!: ImportPanel;
     private dockPanel: DockPanel | null = null;
@@ -87,11 +91,18 @@ export default class JuejinSyncPlugin extends Plugin {
         this.logger = createLogger("boot");
 
         this.settings = new SettingsService({ plugin: this, logger: this.logger });
+        this.imageCache = new SettingsImageCache({ settings: this.settings, logger: createLogger("images") });
+        // §13 ①b: the cache is loaded once at boot; afterwards `get` is synchronous, which is
+        // what the pipeline's port requires. A failed load degrades to "no cache this session".
+        void this.imageCache.init();
         this.kernelClient = new KernelClient({ app: this.app, logger: createLogger("kernel") });
 
         const proxy = new HttpProxy({
             timeoutMs: 30000,
             minIntervalMs: 1000,
+            // §13 ③: read traffic (taxonomy probes, tag search) has its own, shorter cadence —
+            // writes keep the user-configured interval, reads no longer wait behind them.
+            readIntervalMs: 250,
             logger: createLogger("proxy"),
         });
         this.proxy = proxy;
@@ -149,6 +160,13 @@ export default class JuejinSyncPlugin extends Plugin {
             logger: createLogger("ui"),
             onDone: (result) => this.handleResult(result),
         });
+        this.batchDialog = new BatchDialog({
+            i18n: this.i18n,
+            engine: this.engine,
+            kernel: this.kernelClient,
+            settings: this.settings,
+            logger: createLogger("ui"),
+        });
         this.importPanel = new ImportPanel({
             i18n: this.i18n,
             importer: this.importer,
@@ -166,6 +184,9 @@ export default class JuejinSyncPlugin extends Plugin {
             isImportEnabled: () => this.enableReverseImport,
             onSync: () => {
                 void this.syncDoc(this.activeDocId);
+            },
+            onBatch: () => {
+                void this.openBatch();
             },
             onRefresh: () => {
                 // Resolve from scratch: the cached id can be stale after a reload or a tab switch.
@@ -219,6 +240,7 @@ export default class JuejinSyncPlugin extends Plugin {
         this.dockPanel = null;
         // Tear down every dialog surface so no detached DOM, listener or pending timer survives.
         this.syncDialog?.dispose();
+        this.batchDialog?.dispose();
         this.settingsPanel?.dispose();
         this.resultPanel?.dispose();
         this.importPanel?.dispose();
@@ -376,6 +398,31 @@ export default class JuejinSyncPlugin extends Plugin {
     }
 
     /**
+     * §13 ⑤: batch sync entry. Same admission gates as {@link syncDoc} (risk ack + credential),
+     * then hands over to the batch dialog, which enforces draft mode itself.
+     */
+    private async openBatch(): Promise<void> {
+        if (getFrontend() === "mobile") {
+            showMessage(this.t("plugin.mobileUnsupported"), 4000, "info");
+            return;
+        }
+        const settings = await this.settings.load();
+        if (!settings.riskAccepted) {
+            showMessage(this.t("settings.risk.required"), 6000, "info");
+            await this.openSettings();
+            return;
+        }
+        const credential = await this.settings.getCredential();
+        if (!credential) {
+            showMessage(this.t("sync.blocked.noCredential"), 6000, "error");
+            await this.openSettings();
+            return;
+        }
+        this.applySettings(settings);
+        await this.batchDialog.open();
+    }
+
+    /**
      * Siyuan hook invoked by the gear button in 集市 → 已下载. The base implementation opens
      * nothing, so without this override that entry looks like an empty settings page.
      */
@@ -480,10 +527,12 @@ export default class JuejinSyncPlugin extends Plugin {
         this.pipeline.configure({
             uploadEnabled: settings.autoUploadImages,
             intervalMs: settings.requestIntervalMs,
+            cache: this.imageCache,
         });
         this.proxy.configure({
             timeoutMs: settings.syncTimeoutMs,
             minIntervalMs: settings.requestIntervalMs,
+            readIntervalMs: 250,
         });
         // Entry toggles are read lazily by the dock, so an explicit re-render makes a saved
         // change visible straight away. Commands still need a reload (see `registerCommands`).

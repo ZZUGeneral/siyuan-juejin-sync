@@ -16,8 +16,8 @@
 import type { Plugin } from "siyuan";
 import { SyncError } from "./errors";
 import type { Logger } from "./logger";
-import { ErrorKind, type JuejinCredential, type JuejinMetaCache, type NotebookMapping, type SyncHistoryEntry, type SyncSettings } from "../types";
-import { HISTORY_LIMIT, SECRET_NAME, STORAGE_KEY } from "../types";
+import { ErrorKind, type ImageCacheEntry, type JuejinCredential, type JuejinMetaCache, type LastRunRecord, type NotebookMapping, type SyncHistoryEntry, type SyncSettings, type Degradation, type SyncStatus } from "../types";
+import { HISTORY_LIMIT, IMAGE_CACHE_LIMIT, LAST_RUN_DOC_LIMIT, SECRET_NAME, STORAGE_KEY } from "../types";
 
 /**
  * Factory defaults.
@@ -38,6 +38,7 @@ export const DEFAULT_SETTINGS: SyncSettings = {
     appendLinkToDoc: false,
     syncTimeoutMs: 30000,
     requestIntervalMs: 1000,
+    allowUpdatePublished: false,
     enableReverseImport: false,
     reverseImportNotebook: "",
     reverseImportPathTemplate: "",
@@ -114,6 +115,7 @@ export function normalizeSettings(raw: unknown): SyncSettings {
         appendLinkToDoc: Boolean(source.appendLinkToDoc),
         syncTimeoutMs: clampNumber(source.syncTimeoutMs, DEFAULT_SETTINGS.syncTimeoutMs, TIMEOUT_MIN, TIMEOUT_MAX),
         requestIntervalMs: clampNumber(source.requestIntervalMs, DEFAULT_SETTINGS.requestIntervalMs, INTERVAL_MIN, INTERVAL_MAX),
+        allowUpdatePublished: Boolean(source.allowUpdatePublished),
         enableReverseImport: Boolean(source.enableReverseImport),
         reverseImportNotebook: typeof source.reverseImportNotebook === "string" ? source.reverseImportNotebook : "",
         reverseImportPathTemplate:
@@ -340,6 +342,93 @@ export class SettingsService {
         return next;
     }
 
+    /* ---------------- 0.2.0: image cache + last run ---------------- */
+
+    /**
+     * Persistent `sha256 → CDN URL` map (§13 ①b).
+     *
+     * @param known Optional in-memory view of the *current* hashes, used to refresh the LRU
+     *              timestamps of entries that were just reused.
+     */
+    async loadImageCache(refreshHashes?: string[]): Promise<Record<string, ImageCacheEntry>> {
+        const raw = await this.read(STORAGE_KEY.IMAGE_CACHE);
+        const source = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const out: Record<string, ImageCacheEntry> = {};
+        Object.entries(source).forEach(([hash, value]) => {
+            if (!value || typeof value !== "object") {
+                return;
+            }
+            const record = value as Record<string, unknown>;
+            const url = typeof record.url === "string" ? record.url : "";
+            if (!url) {
+                return;
+            }
+            out[hash] = {
+                url,
+                mime: typeof record.mime === "string" ? record.mime : "",
+                at: typeof record.at === "string" ? record.at : "",
+            };
+        });
+        if (refreshHashes && refreshHashes.length > 0) {
+            // LRU refresh: re-used entries move to "now" so the trim keeps the hot ones.
+            const at = new Date().toISOString();
+            let touched = false;
+            refreshHashes.forEach((hash) => {
+                if (out[hash] && out[hash].at !== at) {
+                    out[hash] = { ...out[hash], at };
+                    touched = true;
+                }
+            });
+            if (touched) {
+                await this.write(STORAGE_KEY.IMAGE_CACHE, trimImageCache(out));
+            }
+        }
+        return out;
+    }
+
+    async saveImageCache(entries: Record<string, ImageCacheEntry>): Promise<void> {
+        const current = await this.loadImageCache();
+        const merged = { ...current, ...entries };
+        await this.write(STORAGE_KEY.IMAGE_CACHE, trimImageCache(merged));
+    }
+
+    /** Read one document's persisted last-run record, or `null`. */
+    async loadLastRun(docId: string): Promise<LastRunRecord | null> {
+        const raw = await this.read(STORAGE_KEY.LAST_RUN);
+        if (!raw || typeof raw !== "object") {
+            return null;
+        }
+        const record = (raw as Record<string, unknown>)[docId];
+        if (!record || typeof record !== "object") {
+            return null;
+        }
+        return normalizeLastRun(docId, record as Record<string, unknown>);
+    }
+
+    /** Persist/refresh one document's record and trim the map to the LRU cap. */
+    async saveLastRun(record: LastRunRecord): Promise<void> {
+        const raw = await this.read(STORAGE_KEY.LAST_RUN);
+        const source = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const map: Record<string, LastRunRecord> = {};
+        Object.entries(source).forEach(([docId, value]) => {
+            if (value && typeof value === "object") {
+                const normalized = normalizeLastRun(docId, value as Record<string, unknown>);
+                if (normalized) {
+                    map[docId] = normalized;
+                }
+            }
+        });
+        map[record.docId] = record;
+        const trimmed = Object.values(map)
+            .sort((a, b) => (a.at < b.at ? 1 : -1))
+            .slice(0, LAST_RUN_DOC_LIMIT);
+        const next: Record<string, LastRunRecord> = {};
+        trimmed.forEach((entry) => {
+            next[entry.docId] = entry;
+        });
+        await this.write(STORAGE_KEY.LAST_RUN, next);
+    }
+
     /** Wipe every plugin-owned file (called from `uninstall`). */
     async clearAll(): Promise<void> {
         for (const key of Object.values(STORAGE_KEY)) {
@@ -358,4 +447,80 @@ export class SettingsService {
 export function effectivePathTemplate(settings: SyncSettings, fallback: string): string {
     const value = settings.reverseImportPathTemplate.trim();
     return value.length > 0 ? value : fallback;
+}
+
+/** Keep the newest {@link IMAGE_CACHE_LIMIT} entries of the image cache. */
+export function trimImageCache(entries: Record<string, ImageCacheEntry>): Record<string, ImageCacheEntry> {
+    const keys = Object.keys(entries);
+    if (keys.length <= IMAGE_CACHE_LIMIT) {
+        return entries;
+    }
+    const ordered = keys.sort((a, b) => (entries[a].at < entries[b].at ? 1 : -1)).slice(0, IMAGE_CACHE_LIMIT);
+    const out: Record<string, ImageCacheEntry> = {};
+    ordered.forEach((hash) => {
+        out[hash] = entries[hash];
+    });
+    return out;
+}
+
+function toStringArrayLoose(value: unknown): string[] {
+    return Array.isArray(value) ? value.map((item) => String(item)).filter((item) => item.length > 0) : [];
+}
+
+function toDegradations(value: unknown): Degradation[] {
+    if (!Array.isArray(value)) {
+        return [];
+    }
+    return value
+        .filter((item): item is Record<string, unknown> => !!item && typeof item === "object")
+        .map((item) => ({
+            kind: String(item.kind ?? "unsupported-block") as Degradation["kind"],
+            count: Number(item.count ?? 0),
+            sample: typeof item.sample === "string" ? item.sample : undefined,
+        }))
+        .filter((item) => item.count > 0);
+}
+
+function normalizeLastRun(docId: string, record: Record<string, unknown>): LastRunRecord | null {
+    const contentHash = typeof record.contentHash === "string" ? record.contentHash : "";
+    const draftId = typeof record.draftId === "string" ? record.draftId : "";
+    if (!contentHash || !draftId) {
+        return null;
+    }
+    return {
+        docId,
+        contentHash,
+        title: String(record.title ?? ""),
+        brief: String(record.brief ?? ""),
+        categoryId: String(record.categoryId ?? ""),
+        tagIds: toStringArrayLoose(record.tagIds),
+        draftId,
+        status: (typeof record.status === "string" && record.status ? record.status : "draft") as SyncStatus,
+        imageFailed: Number(record.imageFailed ?? 0),
+        failedRefs: Array.isArray(record.failedRefs)
+            ? record.failedRefs
+                  .filter((item): item is Record<string, unknown> => !!item && typeof item === "object")
+                  .map((item) => ({
+                      ref: String(item.ref ?? ""),
+                      assetPath: typeof item.assetPath === "string" && item.assetPath ? item.assetPath : undefined,
+                  }))
+                  .filter((item) => item.ref.length > 0)
+            : [],
+        degradations: toDegradations(record.degradations),
+        at: typeof record.at === "string" ? record.at : "",
+    };
+}
+
+/** ⑪ (§13): a taxonomy cache older than this many days is "stale" for UI hinting. */
+export const META_STALE_DAYS = 30;
+
+export function isMetaStale(meta: JuejinMetaCache | null, now = Date.now()): boolean {
+    if (!meta || !meta.fetchedAt) {
+        return false;
+    }
+    const at = Date.parse(meta.fetchedAt);
+    if (!Number.isFinite(at)) {
+        return false;
+    }
+    return now - at > META_STALE_DAYS * 24 * 60 * 60 * 1000;
 }

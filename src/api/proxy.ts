@@ -41,6 +41,15 @@ export interface ProxyRequest {
     contentType?: string;
     responseEncoding?: ResponseEncoding;
     timeoutMs?: number;
+    /**
+     * Traffic class (0.2.0 §13 ③): `read` requests are idempotent queries that run on their own
+     * lighter rate-limit chain and get a single transient-error retry; `write` requests (any
+     * server-side mutation, including the ImageX `Apply`/`Commit` pair that travels as GET)
+     * keep the full FR-20 interval and are never retried here.
+     *
+     * Defaults to `"write"` — the safe lane — so callers must opt *into* the fast lane.
+     */
+    kind?: "read" | "write";
 }
 
 export interface ProxyResponse {
@@ -57,9 +66,18 @@ export interface HttpProxyOptions {
     logger: Logger;
     /** Default per-request timeout in ms. */
     timeoutMs?: number;
-    /** Minimum gap between two outgoing requests (FR-20, risk-control mitigation). */
+    /** Minimum gap between two outgoing **write** requests (FR-20, risk-control mitigation). */
     minIntervalMs?: number;
+    /**
+     * Minimum gap between two outgoing **read** requests (0.2.0 §13 ③). Reads are idempotent
+     * taxonomy/credential queries the Juejin website itself fires constantly, so they get a
+     * lighter lane instead of sharing the mutation interval.
+     */
+    readIntervalMs?: number;
 }
+
+/** Backoff before the single retry of a transient read error (0.2.0 §13 ⑩). */
+const READ_RETRY_BACKOFF_MS = 1000;
 
 interface KernelProxyData {
     status?: number;
@@ -98,27 +116,40 @@ export class HttpProxy {
     private readonly logger: Logger;
     private timeoutMs: number;
     private minIntervalMs: number;
-    /** Serializes spaced requests; each link resolves only after the previous request finishes. */
-    private chain: Promise<unknown> = Promise.resolve();
+    private readIntervalMs: number;
+    /** Serializes spaced write requests; each link resolves only after the previous request finishes. */
+    private writeChain: Promise<unknown> = Promise.resolve();
+    /** Independent, lighter chain for idempotent reads (§13 ③). */
+    private readChain: Promise<unknown> = Promise.resolve();
 
     constructor(options: HttpProxyOptions) {
         this.logger = options.logger;
         this.timeoutMs = options.timeoutMs ?? 30000;
         this.minIntervalMs = options.minIntervalMs ?? 0;
+        this.readIntervalMs = options.readIntervalMs ?? 250;
     }
 
     /** Update runtime knobs after the user edits the settings (no restart needed). */
-    configure(options: { timeoutMs?: number; minIntervalMs?: number }): void {
+    configure(options: { timeoutMs?: number; minIntervalMs?: number; readIntervalMs?: number }): void {
         if (typeof options.timeoutMs === "number") {
             this.timeoutMs = options.timeoutMs;
         }
         if (typeof options.minIntervalMs === "number") {
             this.minIntervalMs = options.minIntervalMs;
         }
+        if (typeof options.readIntervalMs === "number") {
+            this.readIntervalMs = options.readIntervalMs;
+        }
     }
 
     /** JSON POST with an optional body. */
-    async postJson(url: string, body: unknown, headers?: Record<string, string>, timeoutMs?: number): Promise<ProxyResponse> {
+    async postJson(
+        url: string,
+        body: unknown,
+        headers?: Record<string, string>,
+        timeoutMs?: number,
+        kind: "read" | "write" = "write",
+    ): Promise<ProxyResponse> {
         const text = typeof body === "string" ? body : JSON.stringify(body ?? {});
         return this.request({
             url,
@@ -127,15 +158,21 @@ export class HttpProxy {
             contentType: "application/json",
             headers: { "Content-Type": "application/json", ...(headers ?? {}) },
             timeoutMs,
+            kind,
         });
     }
 
-    /** JSON GET (no body). */
-    async getJson(url: string, headers?: Record<string, string>, timeoutMs?: number): Promise<ProxyResponse> {
-        return this.request({ url, method: "GET", headers, timeoutMs });
+    /** JSON GET (no body) — defaults to the read lane. */
+    async getJson(
+        url: string,
+        headers?: Record<string, string>,
+        timeoutMs?: number,
+        kind: "read" | "write" = "read",
+    ): Promise<ProxyResponse> {
+        return this.request({ url, method: "GET", headers, timeoutMs, kind });
     }
 
-    /** Binary POST (`payloadEncoding: "base64"`). */
+    /** Binary POST (`payloadEncoding: "base64"`) — always a mutation. */
     async postBinary(url: string, bytes: ArrayBuffer, headers?: Record<string, string>): Promise<ProxyResponse> {
         return this.request({
             url,
@@ -143,12 +180,13 @@ export class HttpProxy {
             bytes,
             contentType: "application/octet-stream",
             headers: { "Content-Type": "application/octet-stream", ...(headers ?? {}) },
+            kind: "write",
         });
     }
 
-    /** Binary GET (`responseEncoding: "base64"`). */
+    /** Binary GET (`responseEncoding: "base64"`) — idempotent download. */
     async getBinary(url: string, headers?: Record<string, string>): Promise<ProxyResponse> {
-        return this.request({ url, method: "GET", headers, responseEncoding: "base64" });
+        return this.request({ url, method: "GET", headers, responseEncoding: "base64", kind: "read" });
     }
 
     /**
@@ -158,18 +196,52 @@ export class HttpProxy {
      *         with `status >= 400`; the body is preserved so callers can parse `err_no`.
      */
     async request(req: ProxyRequest): Promise<ProxyResponse> {
-        if (this.minIntervalMs <= 0) {
-            return this.performRequest(req);
+        const kind = req.kind ?? "write";
+        const chain = kind === "read" ? this.readChain : this.writeChain;
+        const interval = kind === "read" ? this.readIntervalMs : this.minIntervalMs;
+        if (interval <= 0) {
+            return this.attempt(req, kind);
         }
         // Serialize outgoing requests and hold a full minimum gap after each one *finishes*
         // (end-to-start). A bare `lastRequestAt` check has no mutex, so concurrent callers all
         // read the same timestamp and slip past FR-20's spacing; chaining closes that race.
-        const task = this.chain.then(() => this.performRequest(req));
-        this.chain = task.then(
-            () => sleep(this.minIntervalMs),
-            () => sleep(this.minIntervalMs),
+        const task = chain.then(() => this.attempt(req, kind));
+        const tail = task.then(
+            () => sleep(interval),
+            () => sleep(interval),
         );
+        if (kind === "read") {
+            this.readChain = tail;
+        } else {
+            this.writeChain = tail;
+        }
         return task;
+    }
+
+    /**
+     * One physical round trip, with the §13 ⑩ policy: a *read* that failed for a transient
+     * reason (transport error or HTTP 5xx) is retried exactly once after a backoff. Writes are
+     * never retried here — D4 forbids blind retries of mutations, and a duplicate `create`
+     * would produce a second draft.
+     */
+    private async attempt(req: ProxyRequest, kind: "read" | "write"): Promise<ProxyResponse> {
+        if (kind !== "read") {
+            return this.performRequest(req);
+        }
+        try {
+            return await this.performRequest(req);
+        } catch (error) {
+            if (!(error instanceof ProxyError)) {
+                throw error;
+            }
+            const transient = error.reason === "transport" || (error.reason === "http" && error.status >= 500);
+            if (!transient) {
+                throw error;
+            }
+            this.logger.warn(`read request failed transiently (${error.reason}/${error.status}), retrying once: ${redactUrl(req.url)}`);
+            await sleep(READ_RETRY_BACKOFF_MS);
+            return this.performRequest(req);
+        }
     }
 
     private async performRequest(req: ProxyRequest): Promise<ProxyResponse> {

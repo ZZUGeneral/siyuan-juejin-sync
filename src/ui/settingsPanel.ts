@@ -17,6 +17,7 @@ import type { Logger } from "../core/logger";
 import { textOf } from "../core/i18n";
 import { mergeTags } from "../core/tagPool";
 import type { SettingsService } from "../core/settings";
+import { isMetaStale } from "../core/settings";
 import type { JuejinMetaCache } from "../types";
 import {
     badge,
@@ -364,9 +365,14 @@ export class SettingsPanel {
                     ),
                 );
             }
-            if (tags.length === 0) {
-                tagHolder.append(hint(this.t("settings.tag.empty")));
-            } else {
+                // ⑪: same staleness signal as the sync dialog — the default-category/tag pickers
+                // read the cached pool, and a 30-day-old pool silently rejects modern ids.
+                if (isMetaStale(state.meta)) {
+                    tagHolder.append(hint(this.t("sync.warn.metaStale"), "jjs-hint jjs-hint--warn"));
+                }
+                if (tags.length === 0) {
+                    tagHolder.append(hint(this.t("settings.tag.empty")));
+                } else {
                 const chips = chipInput({
                     all: tags,
                     selected: state.tagIds,
@@ -564,6 +570,22 @@ export class SettingsPanel {
             state.settings = { ...state.settings, reverseImportOverwrite: checked };
         });
         group.append(overwrite.root);
+
+        // §13 ④: published-article updates are opt-in, off by default, and the group itself
+        // says why — the contract is inferred, not verified live (LIVE-CHECK.md item U2).
+        const allowUpdate = checkbox(
+            this.t("settings.allowUpdatePublished.label"),
+            state.settings.allowUpdatePublished,
+            (checked) => {
+                state.settings = { ...state.settings, allowUpdatePublished: checked };
+            },
+        );
+        const experimental = details(this.t("settings.experimental.title"), [
+            hint(this.t("settings.experimental.desc"), "jjs-hint jjs-hint--warn"),
+            allowUpdate.root,
+            hint(this.t("settings.allowUpdatePublished.desc"), "jjs-hint"),
+        ], false);
+        group.append(experimental);
 
         // A5: collapsed by default so it never distracts from the normal flow.
         const probeBody = el("div", { class: "jjs-row jjs-row--end" });

@@ -44,10 +44,10 @@ describe("bundle hygiene", () => {
         expect(Object.keys(zh).length).toBe(Object.keys(en).length);
     });
 
-    it("uses only the six documented domains", () => {
+    it("uses only the seven documented domains", () => {
         const domains = [...new Set([...Object.keys(zh), ...Object.keys(en)].map((key) => key.split(".")[0]))].sort();
         // `common` is the documented extra group used by shared UI controls (§8.5).
-        expect(domains).toEqual(["common", "err", "image", "import", "plugin", "settings", "sync"]);
+        expect(domains).toEqual(["batch", "common", "err", "image", "import", "plugin", "settings", "sync"]);
     });
 
     it("keeps keys free of spaces and CJK characters", () => {

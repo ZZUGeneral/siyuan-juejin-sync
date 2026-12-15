@@ -67,7 +67,7 @@ describe("V1 · zh_CN and en_US expose the same keys", () => {
 
     it("uses only the allowed domains", () => {
         const domains = new Set(Object.keys(zh).map((key) => key.split(".")[0]));
-        expect([...domains].sort()).toEqual(["common", "err", "image", "import", "plugin", "settings", "sync"]);
+        expect([...domains].sort()).toEqual(["batch", "common", "err", "image", "import", "plugin", "settings", "sync"]);
     });
 });
 

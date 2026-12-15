@@ -34,7 +34,7 @@ import { toSyncError } from "../core/errors";
 import { textOf } from "../core/i18n";
 import { countNewTags, mergeTags } from "../core/tagPool";
 import type { Logger } from "../core/logger";
-import type { SettingsService } from "../core/settings";
+import { isMetaStale, type SettingsService } from "../core/settings";
 import type { SyncEngine, SyncOverrides } from "../core/syncEngine";
 import {
     badge,
@@ -181,6 +181,24 @@ export class SyncDialog {
             root.append(
                 el("div", { class: "jjs-notice jjs-notice--quiet" }, [
                     el("div", { class: "jjs-notice__body", text: this.t("sync.hint.maybePublished") }),
+                ]),
+            );
+        }
+        if (preview.status === "published" && preview.action === "updated") {
+            // ④ experimental published-update: full width and warning-coloured, the same visual
+            // weight as the publish notice — this run rewrites a public article in place.
+            root.append(
+                el("div", { class: "jjs-notice jjs-notice--warn" }, [
+                    el("div", { class: "jjs-notice__title", text: this.t("sync.update.confirmTitle") }),
+                    el("div", { class: "jjs-notice__body", text: this.t("sync.dialog.publishedUpdateNotice") }),
+                ]),
+            );
+        }
+        if (isMetaStale(meta)) {
+            // ⑪: the tag/category pool ages; an old pool silently rejects modern tag ids.
+            root.append(
+                el("div", { class: "jjs-notice jjs-notice--quiet" }, [
+                    el("div", { class: "jjs-notice__body", text: this.t("sync.warn.metaStale") }),
                 ]),
             );
         }
@@ -484,6 +502,15 @@ export class SyncDialog {
                 }
                 overrides.confirmedPublish = true;
             }
+            const updatingPublished = !publishing && preview.status === "published" && preview.action === "updated";
+            if (updatingPublished) {
+                // ④: rewriting a public article deserves the same second confirmation as FR-13.
+                const accepted = await this.confirmUpdatePublished(finalTitle, preview.docId);
+                if (!accepted) {
+                    return;
+                }
+                overrides.confirmedUpdatePublished = true;
+            }
             tagView?.dispose();
             dialog.destroy();
             this.dialog = null;
@@ -675,6 +702,17 @@ export class SyncDialog {
     /** FR-13: publishing always asks again, with the final title spelled out. */
     private confirmPublish(title: string, docId: string): Promise<boolean> {
         this.deps.logger.info(`publish confirmation requested for ${docId}`);
+        return this.confirmSecond("sync.publish.confirmTitle", "sync.publish.confirmText", title);
+    }
+
+    /** ④ FR-14①: updating a published article asks again, same shape as FR-13. */
+    private confirmUpdatePublished(title: string, docId: string): Promise<boolean> {
+        this.deps.logger.info(`published-update confirmation requested for ${docId}`);
+        return this.confirmSecond("sync.update.confirmTitle", "sync.update.confirmText", title);
+    }
+
+    /** Shared two-button confirmation; resolves exactly once. */
+    private confirmSecond(titleKey: string, textKey: string, title: string): Promise<boolean> {
         return new Promise<boolean>((resolve) => {
             let settled = false;
             const finish = (value: boolean): void => {
@@ -685,8 +723,8 @@ export class SyncDialog {
                 resolve(value);
             };
             confirmDialog(
-                this.t("sync.publish.confirmTitle"),
-                this.t("sync.publish.confirmText", { title }),
+                this.t(titleKey),
+                this.t(textKey, { title }),
                 () => finish(true),
                 () => finish(false),
                 true,

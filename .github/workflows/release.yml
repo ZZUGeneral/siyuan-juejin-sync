@@ -1,0 +1,37 @@
+name: Release
+
+# A tag like v0.2.0 builds the marketplace package.zip and publishes it as a GitHub
+# Release — the same artifact the CI job already verified, rebuilt from the tagged tree.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Verify (types + tests) and build package
+        run: npm run build:package
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          gh release create "$TAG" package.zip \
+            --title "$TAG" \
+            --notes "见 [docs/LIVE-CHECK.md](docs/LIVE-CHECK.md) 与 [docs/TEST-REPORT.md](docs/TEST-REPORT.md)。Marketplace 包：package.zip（解压到 SiYuan plugins 目录即可）。" \
+            --verify-tag

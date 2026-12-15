@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      # The three gates the PRD's D-gates rely on: types, the offline vitest suite (no
+      # network, no SiYuan, no Juejin account), and the production bundle build.
+      - name: Typecheck
+        run: npm run check
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: siyuan-juejin-sync-package
+          path: dist/package.zip
+          if-no-files-found: error

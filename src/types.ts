@@ -46,6 +46,12 @@ export interface SyncSettings {
     appendLinkToDoc: boolean;
     syncTimeoutMs: number;
     requestIntervalMs: number;
+    /**
+     * FR-14① (experimental, default `false`): allow updating an **already published** article
+     * through the unverified `article_draft/update` + article-id contract. Off by default and
+     * still double-confirmed at submit time; a failed update never touches the online original.
+     */
+    allowUpdatePublished: boolean;
     enableReverseImport: boolean;
     reverseImportNotebook: string;
     reverseImportPathTemplate: string;
@@ -87,6 +93,56 @@ export interface SyncHistoryEntry {
     imageFailed: number;
     /** Localized error message, already rendered when the record was created. */
     error?: string;
+}
+
+/* ------------------------------------------------------------------ *
+ * 0.2.0 optimization round (§13)
+ * ------------------------------------------------------------------ */
+
+/** One entry of the persistent `sha256 → CDN URL` image cache (§13 ①b). */
+export interface ImageCacheEntry {
+    url: string;
+    mime: string;
+    /** ISO 8601 UTC of the successful upload; drives LRU trimming. */
+    at: string;
+}
+
+/**
+ * Per-document "last run" record persisted in plugin storage (§13 ①a / ⑥).
+ *
+ * Deliberately **without** the submitted markdown: a retry re-exports and re-sanitizes the
+ * document (verifying the content hash still matches), and the persistent image cache makes
+ * previously-succeeded references free. Storing article bodies in plugin storage would risk
+ * multi-megabyte files for no benefit.
+ */
+export interface LastRunRecord {
+    docId: string;
+    /** sha256 of the S0–S3 output — must still match before a persisted retry runs. */
+    contentHash: string;
+    /** Composed title actually submitted (prefix/suffix included). */
+    title: string;
+    brief: string;
+    categoryId: string;
+    tagIds: string[];
+    draftId: string;
+    status: SyncStatus;
+    /** References that failed locally last time; `0` is also the skip precondition (①a). */
+    imageFailed: number;
+    failedRefs: Array<{ ref: string; assetPath?: string }>;
+    degradations: Degradation[];
+    /** ISO 8601 UTC. */
+    at: string;
+}
+
+/** Aggregated outcome of one batch run (§13 ⑤). */
+export interface BatchSummary {
+    docIds: string[];
+    results: SyncResult[];
+    ok: number;
+    partial: number;
+    failed: number;
+    skipped: number;
+    elapsedMs: number;
 }
 
 /* ------------------------------------------------------------------ *
@@ -517,6 +573,13 @@ export interface JuejinApi {
 
     createDraft(input: DraftInput): Promise<JuejinDraftRef>;
     updateDraft(draftId: string, input: DraftInput): Promise<JuejinDraftRef>;
+    /**
+     * FR-14① (experimental): update an **already published** article in place.
+     *
+     * 【待验证】 the contract is inferred from the web editor (same `article_draft/update`
+     * route, article id instead of draft id); see `docs/LIVE-CHECK.md` before trusting it.
+     */
+    updatePublishedArticle(articleId: string, input: DraftInput): Promise<JuejinArticleRef>;
     getDraft(draftId: string): Promise<JuejinDraftDetail>;
     publishDraft(draftId: string, meta: DraftInput): Promise<JuejinArticleRef>;
     getArticle(articleId: string): Promise<JuejinArticleDetail>;
@@ -571,7 +634,14 @@ export const STORAGE_KEY = {
     META: "juejinMeta",
     IMAGE_CACHE: "imageCache",
     HISTORY: "syncHistory",
+    /** 0.2.0: per-document "last run" records (hash short-circuit + restart-safe retry). */
+    LAST_RUN: "lastRun",
 } as const;
+
+/** LRU cap of the persistent sha256 → CDN URL image cache (0.2.0, §13 ①b). */
+export const IMAGE_CACHE_LIMIT = 300;
+/** How many documents keep a persisted last-run record (0.2.0, §13 ⑥). */
+export const LAST_RUN_DOC_LIMIT = 10;
 
 /** Name of the entry inside SiYuan "Secret and variable" that may hold the credential (§8.8). */
 export const SECRET_NAME = "juejin-sessionid-ss";

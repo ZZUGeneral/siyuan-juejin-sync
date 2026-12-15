@@ -23,6 +23,7 @@ import { BRIEF_MAX, BRIEF_MIN, BLOCK_ATTR } from "../src/types";
 import type {
     JuejinApi,
     KernelApi,
+    LastRunRecord,
     SyncSettings,
     SyncResult,
 } from "../src/types";
@@ -74,6 +75,8 @@ interface Harness {
     kernel: KernelApi;
     store: SyncStore;
     settings: SyncSettings;
+    settingsService: SettingsService;
+    lastRunStore: Map<string, LastRunRecord>;
     attrsOf: (docId?: string) => Record<string, string>;
     syncCalls: () => { created: number; updated: number };
 }
@@ -157,10 +160,21 @@ function createHarness(options: HarnessOptions = {}): Harness {
     });
     const store = new SyncStore();
 
+    // §13 ①a/⑥: the engine persists a per-doc last-run record through the settings service;
+    // this in-memory fake doubles as "what a restart would have left behind".
+    const lastRunStore = new Map<string, LastRunRecord>();
+    const settingsService = {
+        load: async () => settings,
+        loadLastRun: vi.fn(async (docId: string) => lastRunStore.get(docId) ?? null),
+        saveLastRun: vi.fn(async (record: LastRunRecord) => {
+            lastRunStore.set(record.docId, record);
+        }),
+    } as unknown as SettingsService;
+
     const engine = new SyncEngine({
         kernel,
         api: api as unknown as JuejinApi,
-        settings: { load: async () => settings } as unknown as SettingsService,
+        settings: settingsService,
         binding,
         pipeline,
         store,
@@ -174,6 +188,8 @@ function createHarness(options: HarnessOptions = {}): Harness {
         kernel,
         store,
         settings,
+        settingsService,
+        lastRunStore,
         attrsOf: (docId: string = DOC_ID) => ({ ...(attrStore.get(docId) ?? {}) }),
         syncCalls: () => ({
             created: api.createDraft.mock.calls.length,
@@ -188,7 +204,7 @@ function expectedHash(content: string): string {
 }
 
 describe("FR-10 · repeat sync never creates a second article", () => {
-    it("creates once and updates twice across three consecutive runs", async () => {
+    it("creates once, then short-circuits identical repeats (§13 ①a)", async () => {
         const harness = createHarness();
         const results: SyncResult[] = [];
         for (let run = 0; run < 3; run += 1) {
@@ -196,10 +212,14 @@ describe("FR-10 · repeat sync never creates a second article", () => {
         }
 
         expect(results.every((result) => result.ok)).toBe(true);
-        expect(harness.syncCalls()).toEqual({ created: 1, updated: 2 });
+        // Second and third runs: content hash, meta and image outcome all match the persisted
+        // last-run record, so no submission (and since 0.2.0, no upload either — the short
+        // circuit sits before the image stage).
+        expect(harness.syncCalls()).toEqual({ created: 1, updated: 0 });
         expect(results[0].action).toBe("created");
-        expect(results[1].action).toBe("updated");
-        expect(results[2].action).toBe("updated");
+        expect(results[1].action).toBe("skipped");
+        expect(results[2].action).toBe("skipped");
+        expect(harness.api.uploadImage).toHaveBeenCalledTimes(1);
         // One document, one draft id, for ever.
         expect(new Set(results.map((result) => result.draftId))).toEqual(new Set(["draft-1"]));
     });
@@ -334,7 +354,9 @@ describe("§5.2.1 #3 · contentHash is computed before the image URLs are rewrit
 
         await harness.engine.sync(DOC_ID);
         const firstHash = harness.attrsOf()[BLOCK_ATTR.CONTENT_HASH];
-        await harness.engine.sync(DOC_ID);
+        // A title change invalidates the §13 ①a short circuit, forcing a real second
+        // submission (with a freshly signed, different CDN URL) against the same draft.
+        await harness.engine.sync(DOC_ID, { title: "My Doc 2" });
         const secondHash = harness.attrsOf()[BLOCK_ATTR.CONTENT_HASH];
 
         expect(firstHash).toBe(expectedHash(CONTENT_WITH_IMAGE));
@@ -342,6 +364,7 @@ describe("§5.2.1 #3 · contentHash is computed before the image URLs are rewrit
         // Sanity: the hash is *not* the hash of the submitted (post-replacement) body,
         // which would change on every sync because the CDN URL is signed.
         const submitted = harness.api.updateDraft.mock.calls[0][1] as { markdown: string };
+        expect(submitted.markdown).toContain("https://cdn.example/bbb.png");
         expect(sha256Hex(submitted.markdown)).not.toBe(firstHash);
     });
 });

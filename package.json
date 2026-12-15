@@ -1,6 +1,6 @@
 {
   "name": "siyuan-juejin-sync",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "SiYuan Note ⇄ Juejin sync plugin (unofficial private API)",
   "type": "module",
   "license": "MIT",
@@ -19,7 +19,8 @@
     "build": "npm run check && vite build",
     "check": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
-    "test:i18n": "vitest run tests/i18n.test.ts"
+    "test:i18n": "vitest run tests/i18n.test.ts",
+    "build:package": "npm run build && cd dist && rm -f ../package.zip && zip -r ../package.zip . -x '*.DS_Store'"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

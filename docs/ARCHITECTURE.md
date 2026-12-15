@@ -1472,3 +1472,28 @@ UI 必须显示 `credential.source` 对应的标记，**逐字使用 A7 裁定�
 
 **仍未验证（不可声明已验证可用）**：ImageX 五步签名/上传、draftBody 字段名与 `edit_type:10`、`update` 用 `id` 还是 `draft_id` 这三处推断契约，离线绿测试无法证伪。**交付硬门禁**：一次带真实凭证的单篇同步（含 1 张本地图片）五步全绿。详见 `docs/TEST-REPORT.md`。
 
+
+---
+
+## 13. 0.2.0 优化轮（2026-12-15，代码已实现，500 用例全绿）
+
+> 起因：对 v0.1.1 做的一轮性能/健壮性审查（审查结论与 §12 同源）。下表 12 项**全部落地**；
+> 其中 ④⑤ 依赖真实接口契约，实现为「实验性/仅草稿」，联调放行条件见 `docs/LIVE-CHECK.md`。
+
+| # | 事项 | 结论（已实现） | 落地位置 |
+| --- | --- | --- | --- |
+| **①a** | 重复同步短路 | 内容哈希 + 元数据（标题/摘要/分类/标签）与上次**完全一致**且图片零失败时，`run()` 在 preflight **之前**返回 `action:"skipped"`，不发任何网络请求。比较值取 clean 体派生（图片失败在 brief 窗口时摘要必不同 → 自然落回全量提交，保守方向） | `src/core/syncEngine.ts` run() 前段；`tests/optimizations.test.ts` ①a |
+| **①b** | 图片内容寻址缓存 | `sha256(字节) → CDN URL` 持久化（LRU 500 上限），命中免上传；`put` 合并 + `reused` 刷 LRU 时间戳，`flush` 每轮 `process()` 恰一次写盘。同图改名/多文档复用同一图片均命中 | `src/core/images.ts`（PersistentImageCache 端口）、`src/core/imageCache.ts`（storage 适配）、`src/core/settings.ts`（juejinImageCache 存储 + clearAll 纳管）；`tests/optimizations.test.ts` ①b |
+| **②** | preflight→process 双读 | 预检读过的字节进 `ImagePipeline` 二进制缓存，`process` 直接复用；同一文件一轮只读一次。上传后清缓存防陈旧 | `src/core/images.ts` `binaries`；`tests/syncEngine.test.ts` |
+| **③** | 读写分流 | GET（分类/标签/搜索/页面读）走独立读链（默认 250ms 间隔），POST（建/改/发布/上传）走写链（`requestIntervalMs`），互不排队。读写都保持串行 + 整间隔（FR-20 风控语义不放宽，仅读链提速） | `src/api/proxy.ts` read/write 双链；`tests/errors.test.ts` |
+| **④** | 已发布文章更新（实验） | 新设置 `allowUpdatePublished`（默认 false，藏在「高级 / 实验性」折叠组）。开启后已发布文档可同步更新：引擎级**双重门**（设置 on + `confirmedUpdatePublished` 确认位，同 FR-13 形状），走 `updatePublishedArticle(articleId, …)`。接口拼写按 §12 的「推断契约」实现（`article_draft/update + id`），**未联调前不得对重要文章使用** | `src/core/syncEngine.ts`、`src/api/juejin.ts`、`src/ui/syncDialog.ts` 确认复选、`src/ui/settingsPanel.ts`；`tests/optimizations.test.ts` ④ |
+| **⑤** | 批量同步 | `syncBatch(docIds)` 串行逐篇（每篇走完整 run 管线，skip/失败互不影响）；`batchActive` 在首个 await 前同步置位（防批内竞争）；publish 模式整体拒绝（批量发布风险过高，P1 不做）；Dock「批量同步」打开独立对话框：笔记本选择 → SQL 文档列表 → 勾选 → 汇总面板（ok/partial/failed/skipped + 用时）。结果照常逐篇进历史 | `src/core/syncEngine.ts` syncBatch、`src/ui/batchDialog.ts`、`src/ui/dockPanel.ts` 入口、`src/index.ts` 接线；`tests/optimizations.test.ts` ⑤ |
+| **⑥** | 失败重试跨重启 | 引擎每轮把 last-run（哈希/元数据/失败清单/结果）持久化到 storage（`juejinLastRun`）；重启后 `retryFailedImages` 无内存态时走 `restoreLastRun`：重导出→重清洗→哈希校验，成功图片从 ①b 缓存解析 URL，只补传真失败的那几张。published 记录拒绝恢复（回落全量同步，仍撞 ④ 的门） | `src/core/syncEngine.ts` restoreLastRun/persistLastRun、`src/core/settings.ts`；`tests/optimizations.test.ts` ⑥ |
+| **⑦** | CI + 自动发布 | GitHub Actions：push/PR 跑 `check+test+build` 并上传 package.zip 工件；`v*` tag 自动构建并以同一工件发 GitHub Release。新增 `npm run build:package`（build + zip dist） | `.github/workflows/ci.yml`、`.github/workflows/release.yml`、`package.json` scripts |
+| **⑧** | 移动端声明收敛 | `frontends` 删除 `mobile`/`browser-mobile`（0.1.x 代码从不声明支持移动端 UI，声明与事实不符）。backends 保留（数据格式无移动端特定风险） | `plugin.json` |
+| **⑨** | 联调清单 | `docs/LIVE-CHECK.md`：U 系列（0.1.x 遗留推断契约）+ V 系列（①a/①b/⑥/⑤/③/⑩/④/⑪ 的真实环境验证法），含 ④ 转正条件 | `docs/LIVE-CHECK.md` |
+| **⑩** | 只读请求瞬时故障重试 | GET 遇 transport 错误或 HTTP 5xx → 恰好重试一次（1s 退避）；写请求**绝不**自动重试（D4：盲重试突变可能造成重复草稿）。401/403/429 等非瞬时错误不重试 | `src/api/proxy.ts` `attempt()`；`tests/errors.test.ts` |
+| **⑪** | 标签池过期提示 | `juejinMeta.fetchedAt` 距今 >30 天时，同步对话框标签下拉与设置页标签组显示警示行（提示刷新），不阻断 | `src/ui/syncDialog.ts`、`src/ui/settingsPanel.ts`；`tests/syncdialog-ui.test.ts` |
+
+**新增持久化键**（均纳入 `clearAll` 卸载清理）：`juejinImageCache`（§13 ①b）、`juejinLastRun`（§13 ⑥）。
+**版本**：0.1.1 → 0.2.0（功能发布：④⑤ 新能力 + ①②③⑥ 性能与可靠性 + ⑦⑧⑨ 工程化）。

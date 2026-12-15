@@ -2,7 +2,7 @@
   "name": "siyuan-juejin-sync",
   "author": "YHL",
   "url": "https://github.com/ZZUGeneral/siyuan-juejin-sync",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "minAppVersion": "3.8.5",
   "backends": [
     "windows",
@@ -15,9 +15,7 @@
   "frontends": [
     "desktop",
     "desktop-window",
-    "mobile",
-    "browser-desktop",
-    "browser-mobile"
+    "browser-desktop"
   ],
   "displayName": {
     "default": "Juejin Sync",

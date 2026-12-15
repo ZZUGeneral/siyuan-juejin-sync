@@ -12,7 +12,7 @@
  *  - **D2** the pre-flight result is only ever turned into warnings. There is no early return
  *    between the pre-flight and the draft submission.
  */
-import type { JuejinApi, DraftInput, DocBinding, KernelApi, SyncAction, SyncPreview, SyncResult, SyncStatus } from "../types";
+import type { BatchSummary, ImageRef, JuejinApi, DraftInput, DocBinding, KernelApi, LastRunRecord, SyncAction, SyncPreview, SyncResult, SyncStatus } from "../types";
 import { BRIEF_MIN, ErrorKind } from "../types";
 import { draftUrl } from "../api/juejin";
 import { countChars, buildBrief, fitBrief, plainText } from "./brief";
@@ -32,6 +32,8 @@ export interface SyncOverrides {
     tagIds?: string[];
     /** Set only after the second confirmation of `publishMode === "publish"` (FR-13). */
     confirmedPublish?: boolean;
+    /** FR-14①: set only after the dialog collected an explicit second confirmation. */
+    confirmedUpdatePublished?: boolean;
 }
 
 export interface SyncEngineOptions {
@@ -58,11 +60,25 @@ interface LastRun {
     degradations: SyncResult["degradations"];
     meta: DraftInput;
     draftId: string;
+    /** FR-14①: set when the last submission was a published-article update. */
+    articleId?: string;
+    status?: SyncStatus;
+}
+
+/** Order-insensitive tag list equality (the skip gate compares user-edited tags). */
+function sameTagIds(a: string[], b: string[]): boolean {
+    if (a.length !== b.length) {
+        return false;
+    }
+    const seen = new Set(a);
+    return b.every((id) => seen.has(id)) && new Set(b).size === b.length;
 }
 
 export class SyncEngine {
     private readonly deps: SyncEngineOptions;
     private lastRun: LastRun | null = null;
+    /** True while a batch run owns the loop; single-doc `sync()` politely refuses (§13 ⑤). */
+    private batchActive = false;
 
     constructor(options: SyncEngineOptions) {
         this.deps = options;
@@ -100,8 +116,16 @@ export class SyncEngine {
             categoryId: meta.categoryId,
             tagIds: meta.tagIds,
             // FR-28: an imported document always starts a new article, even if a stale draft-id
-            // survived from before the import.
-            action: binding.draftId && binding.status !== "imported" ? "updated" : "created",
+            // survived from before the import. A *published* document is "blocked" unless the
+            // experimental FR-14① update path is enabled (§13 ④).
+            action:
+                binding.status === "published"
+                    ? settings.allowUpdatePublished && binding.articleId
+                        ? "updated"
+                        : "blocked"
+                    : binding.draftId && binding.status !== "imported"
+                      ? "updated"
+                      : "created",
             status: binding.status ?? "unsynced",
             publishMode: settings.publishMode,
             binding,
@@ -116,6 +140,20 @@ export class SyncEngine {
 
     /** Execute one sync. Never throws; every failure becomes a {@link SyncResult}. */
     async sync(docId: string, overrides: SyncOverrides = {}): Promise<SyncResult> {
+        // A batch run owns the pipeline loop; a single-doc sync racing it would interleave two
+        // drafts and corrupt the busy flag (§13 ⑤).
+        if (this.batchActive) {
+            return this.blockedResult(
+                docId,
+                new Date().toISOString(),
+                Date.now(),
+                new SyncError(ErrorKind.UNKNOWN, { i18nKey: "sync.blocked.busy" }),
+            );
+        }
+        return this.executeSync(docId, overrides);
+    }
+
+    private async executeSync(docId: string, overrides: SyncOverrides): Promise<SyncResult> {
         const startedAt = new Date().toISOString();
         const startedMs = Date.now();
         const state = this.deps.store.getState();
@@ -164,9 +202,18 @@ export class SyncEngine {
         const clean = sanitize(doc.content, { placeholder: this.placeholder });
         const binding = await this.deps.binding.read(docId);
 
-        // ---- repeat-sync guard (FR-10)
-        if (binding.status === "published") {
+        // ---- repeat-sync guard (FR-10) + experimental update path (FR-14①, §13 ④)
+        const updatePublished =
+            binding.status === "published" &&
+            settings.allowUpdatePublished &&
+            (binding.articleId ?? "").length > 0;
+        if (binding.status === "published" && !updatePublished) {
             throw new SyncError(ErrorKind.UNKNOWN, { i18nKey: "sync.blocked.published" });
+        }
+        if (updatePublished && !overrides.confirmedUpdatePublished) {
+            // Default-safe, same shape as FR-13: the engine never performs a public mutation
+            // because a setting alone says so.
+            throw new SyncError(ErrorKind.UNKNOWN, { i18nKey: "sync.update.confirmRequired" });
         }
 
         // ---- meta validation *before* wasting uploads (config check, not content review)
@@ -178,6 +225,62 @@ export class SyncEngine {
         }
         if (meta.tagIds.length === 0) {
             throw new SyncError(ErrorKind.UNKNOWN, { i18nKey: "sync.blocked.noTag" });
+        }
+
+        // ---- §13 ①a: hash short-circuit — nothing new to submit, no request leaves the machine.
+        //
+        // Runs *before* preflight/process on purpose: a skip that first re-uploads every image
+        // and then discards the result would burn the FR-20 budget for nothing. Requires the
+        // *persisted* last-run record (the binding alone knows neither the submitted title nor
+        // whether images failed), draft mode (a publish must never be short-circuited), and an
+        // exact match of content hash **and** every meta field the user could have edited in
+        // the dialog. The title/brief compared here are derived from the *clean* body; they
+        // equal the submitted ones unless an image reference falls inside the brief window —
+        // in which case the comparison simply never matches and the run falls through to a
+        // full submission (conservative direction). First sync of a document can never skip.
+        if (
+            settings.publishMode === "draft" &&
+            binding.status === "draft" &&
+            (binding.draftId ?? "").length > 0 &&
+            binding.contentHash === clean.contentHash
+        ) {
+            const skipTitle = this.composeTitle(
+                settings,
+                overrides.title?.trim() || extractTitle(clean.markdown) || this.titleFromPath(doc.hPath),
+            );
+            const fallback = this.deps.translate("sync.brief.fallback");
+            const skipBrief = fitBrief(overrides.brief ?? buildBrief(clean.markdown, { fallback }), { fallback });
+            const record = await this.deps.settings.loadLastRun(docId);
+            if (
+                record &&
+                record.draftId === binding.draftId &&
+                record.status === "draft" &&
+                record.imageFailed === 0 &&
+                record.title === skipTitle &&
+                record.brief === skipBrief &&
+                record.categoryId === meta.categoryId &&
+                sameTagIds(record.tagIds, meta.tagIds)
+            ) {
+                this.deps.logger.info(`sync skipped for ${docId}: content hash and meta unchanged`);
+                return {
+                    ok: true,
+                    partial: false,
+                    docId,
+                    action: "skipped",
+                    status: "draft",
+                    title: skipTitle,
+                    draftId: binding.draftId,
+                    juejinUrl: draftUrl(binding.draftId),
+                    imageTotal: clean.imageRefs.length,
+                    imageUploaded: 0,
+                    imageFailed: [],
+                    degradations: clean.degradations,
+                    warnings,
+                    brief: skipBrief,
+                    startedAt,
+                    elapsedMs: Date.now() - startedMs,
+                };
+            }
         }
 
         // ---- D2: pre-flight is informational only and cannot abort the run
@@ -227,12 +330,18 @@ export class SyncEngine {
         let articleId = isImported ? "" : (binding.articleId ?? "");
         let action: SyncAction = existingDraftId ? "updated" : "created";
 
-        if (settings.publishMode === "publish" && !overrides.confirmedPublish) {
+        if (settings.publishMode === "publish" && !updatePublished && !overrides.confirmedPublish) {
             // Default-safe: publishing is never implied by a setting alone (FR-13).
             throw new SyncError(ErrorKind.UNKNOWN, { i18nKey: "sync.publish.confirmTitle" });
         }
 
-        if (existingDraftId) {
+        if (updatePublished) {
+            // FR-14① (§13 ④): mutate the published article. A rejection here leaves the online
+            // original intact — that is what makes the off-by-default experiment safe.
+            const ref = await this.deps.api.updatePublishedArticle(articleId, input);
+            articleId = ref.articleId;
+            action = "updated";
+        } else if (existingDraftId) {
             try {
                 const updated = await this.deps.api.updateDraft(existingDraftId, input);
                 draftId = updated.draftId;
@@ -279,12 +388,13 @@ export class SyncEngine {
             action = "created";
         }
 
-        if (settings.publishMode === "publish") {
+        if (settings.publishMode === "publish" && !updatePublished) {
             const published = await this.deps.api.publishDraft(draftId, input);
             articleId = published.articleId;
         }
 
-        const status: SyncStatus = settings.publishMode === "publish" ? "published" : "draft";
+        const status: SyncStatus =
+            updatePublished || settings.publishMode === "publish" ? "published" : "draft";
 
         // ---- write back (FR-09)
         this.progress("sync.progress.writing", 0, 0);
@@ -311,7 +421,23 @@ export class SyncEngine {
             degradations: clean.degradations,
             meta: input,
             draftId,
+            articleId: articleId || undefined,
+            status,
         };
+        await this.persistLastRun(docId, {
+            docId,
+            contentHash: clean.contentHash,
+            title: input.title,
+            brief: input.briefContent,
+            categoryId: input.categoryId,
+            tagIds: input.tagIds,
+            draftId,
+            status,
+            imageFailed: images.failed.length,
+            failedRefs: images.failed.map((item) => ({ ref: item.ref, assetPath: item.assetPath })),
+            degradations: clean.degradations,
+            at: new Date().toISOString(),
+        });
 
         const juejinUrl = articleId ? `https://juejin.cn/post/${articleId}` : draftId ? draftUrl(draftId) : "";
 
@@ -341,12 +467,16 @@ export class SyncEngine {
     /**
      * Re-upload only the images that failed in the previous run and update the same draft.
      *
-     * Falls back to a full sync when there is nothing to retry (e.g. after a restart).
+     * Falls back to a full sync when there is nothing to retry. Since 0.2.0 (§13 ⑥) the
+     * fallback chain has one more link: when the in-memory run is gone (restart) but the
+     * persisted last-run record says the document is unchanged, the run is *re-derived* —
+     * re-export, re-sanitize, hash check — and the previously-succeeded images resolve from
+     * the persistent image cache, so only the actually-failed ones are uploaded again.
      */
     async retryFailedImages(docId: string): Promise<SyncResult> {
         // Same busy guard as sync(): a retry running concurrently with a sync would race two
         // updateDraft/createDraft calls against the same draft and corrupt the busy flag.
-        if (this.deps.store.getState().busy) {
+        if (this.deps.store.getState().busy || this.batchActive) {
             return this.blockedResult(
                 docId,
                 new Date().toISOString(),
@@ -354,29 +484,47 @@ export class SyncEngine {
                 new SyncError(ErrorKind.UNKNOWN, { i18nKey: "sync.blocked.busy" }),
             );
         }
-        const last = this.lastRun;
-        if (!last || last.docId !== docId || last.failedRefs.length === 0) {
-            return this.sync(docId);
+        let last = this.lastRun && this.lastRun.docId === docId ? this.lastRun : null;
+        let refs: ImageRef[] | null = null;
+
+        if (!last || last.failedRefs.length === 0) {
+            const restored = await this.restoreLastRun(docId);
+            if (!restored) {
+                return this.sync(docId);
+            }
+            last = restored.last;
+            refs = restored.refs;
         }
-        const startedAt = new Date().toISOString();
-        const startedMs = Date.now();
-        this.deps.store.patch({ busy: true, docId, status: "syncing", banner: null });
-        try {
+        if (!refs) {
             // Only local references can be retried; a remote image is skipped by design (P0),
             // so retrying it would just produce a misleading "asset missing" entry.
-            const refs = last.failedRefs
+            // Computed *before* the busy patch: the fallback must be able to enter sync().
+            const local = last.failedRefs
                 .filter((item) => (item.assetPath ?? "").length > 0)
                 .map((item) => ({
                     kind: "local" as const,
                     ref: item.ref,
                     assetPath: item.assetPath,
                 }));
-            if (refs.length === 0) {
+            if (local.length === 0) {
                 return this.sync(docId);
             }
+            refs = local;
+        }
+
+        const startedAt = new Date().toISOString();
+        const startedMs = Date.now();
+        this.deps.store.patch({ busy: true, docId, status: "syncing", banner: null });
+        try {
             const images = await this.deps.pipeline.process(last.markdown, refs);
             const markdown = images.markdown;
-            await this.deps.api.updateDraft(last.draftId, { ...last.meta, markdown });
+            // FR-14①: a run that updated a published article retries against the article, not
+            // the (frozen) draft.
+            if (last.status === "published" && last.articleId) {
+                await this.deps.api.updatePublishedArticle(last.articleId, { ...last.meta, markdown });
+            } else {
+                await this.deps.api.updateDraft(last.draftId, { ...last.meta, markdown });
+            }
             // Keep the binding truthful after a successful retry (FR-09): refresh sync-time and
             // clear the stale failure note; the content hash is unchanged (S0–S3 output).
             await this.deps.binding.write(docId, {
@@ -388,10 +536,13 @@ export class SyncEngine {
                 partial: images.failed.length > 0 || last.degradations.length > 0,
                 docId,
                 action: "updated",
-                status: "draft",
+                status: last.status === "published" ? "published" : "draft",
                 title: last.meta.title,
+                articleId: last.articleId,
                 draftId: last.draftId,
-                juejinUrl: draftUrl(last.draftId),
+                juejinUrl: last.articleId
+                    ? `https://juejin.cn/post/${last.articleId}`
+                    : draftUrl(last.draftId),
                 imageTotal: images.total,
                 imageUploaded: images.uploaded,
                 imageFailed: images.failed,
@@ -401,6 +552,9 @@ export class SyncEngine {
                 startedAt,
                 elapsedMs: Date.now() - startedMs,
             };
+            // Refresh the persisted record so the next restart still knows what failed (§13 ⑥).
+            await this.persistRetryOutcome(docId, images);
+            this.lastRun = { ...last, markdown, failedRefs: images.failed.map((item) => ({ ref: item.ref, assetPath: item.assetPath })) };
             this.applyResult(result);
             return result;
         } catch (error) {
@@ -413,6 +567,134 @@ export class SyncEngine {
         }
     }
 
+    /**
+     * §13 ⑥: rebuild a retryable run from the persisted record.
+     *
+     * The record deliberately stores no markdown; the body is re-derived (export → sanitize)
+     * and only accepted when the content hash still matches. Published runs are **not**
+     * restorable — updating a public article must go through the confirmed dialog flow again.
+     */
+    private async restoreLastRun(docId: string): Promise<{ last: LastRun; refs: ImageRef[] } | null> {
+        let record: LastRunRecord | null = null;
+        try {
+            record = await this.deps.settings.loadLastRun(docId);
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            this.deps.logger.warn(`loadLastRun(${docId}) failed: ${message}`);
+            return null;
+        }
+        if (!record || record.failedRefs.length === 0 || record.status !== "draft" || !record.draftId) {
+            return null;
+        }
+        const doc = await this.deps.kernel.exportMdContent(docId);
+        const clean = sanitize(doc.content, { placeholder: this.placeholder });
+        if (clean.contentHash !== record.contentHash) {
+            // The document moved on since the failed run — a full sync is the only honest path.
+            this.deps.logger.info(`persisted retry for ${docId} skipped: content changed`);
+            return null;
+        }
+        const last: LastRun = {
+            docId,
+            markdown: clean.markdown,
+            failedRefs: record.failedRefs,
+            degradations: record.degradations,
+            meta: {
+                title: record.title,
+                briefContent: record.brief,
+                categoryId: record.categoryId,
+                tagIds: record.tagIds,
+                markdown: clean.markdown,
+                coverImage: "",
+            },
+            draftId: record.draftId,
+            status: "draft",
+        };
+        // Re-process **all** references: the clean body carries local paths everywhere, and the
+        // previously-succeeded ones resolve from the image cache instead of re-uploading.
+        return { last, refs: clean.imageRefs };
+    }
+
+    /* ---------------- batch (§13 ⑤) ---------------- */
+
+    /**
+     * Sync several documents, one at a time, on the **draft** path only.
+     *
+     * Design limits, deliberately conservative for a first batch feature:
+     *  - serial, never concurrent: one draft pipeline, one FR-20 budget, honest busy state;
+     *  - `publishMode === "publish"` is refused outright — publishing N articles with one
+     *    click is exactly the irreversible action the PRD wants a per-document confirmation
+     *    for, so the caller is told to switch modes instead of being silently throttled;
+     *  - per-document overrides do not exist here: category/tags come from mapping/binding/
+     *    defaults, and a document that cannot resolve them fails *alone* in the summary.
+     *
+     * Never throws; every failure is a per-document {@link SyncResult}.
+     */
+    async syncBatch(
+        docIds: string[],
+        onDoc?: (event: { phase: "start" | "done"; index: number; total: number; docId: string; result?: SyncResult }) => void,
+    ): Promise<BatchSummary> {
+        const startedMs = Date.now();
+        const startedAt = new Date().toISOString();
+
+        if (docIds.length === 0) {
+            return { docIds: [], results: [], ok: 0, partial: 0, failed: 0, skipped: 0, elapsedMs: 0 };
+        }
+        const busyError = (): SyncResult =>
+            this.blockedResult(
+                docIds[0],
+                startedAt,
+                Date.now(),
+                new SyncError(ErrorKind.UNKNOWN, { i18nKey: "sync.blocked.busy" }),
+            );
+        if (this.deps.store.getState().busy || this.batchActive) {
+            const results = docIds.map(() => busyError());
+            return this.batchSummary(docIds, results, startedMs);
+        }
+        // Set BEFORE the first await: a synchronous `sync()` call issued right after
+        // `syncBatch()` (without awaiting it) must already see the batch running and
+        // return busy, instead of racing the batch for the kernel.
+        this.batchActive = true;
+        try {
+            const settings = await this.deps.settings.load();
+            if (settings.publishMode === "publish") {
+                const results = docIds.map((docId) =>
+                    this.blockedResult(
+                        docId,
+                        startedAt,
+                        Date.now(),
+                        new SyncError(ErrorKind.UNKNOWN, { i18nKey: "sync.batch.publishMode" }),
+                    ),
+                );
+                return this.batchSummary(docIds, results, startedMs);
+            }
+
+            const results: SyncResult[] = [];
+            for (let index = 0; index < docIds.length; index += 1) {
+                const docId = docIds[index];
+                onDoc?.({ phase: "start", index, total: docIds.length, docId });
+                const result = await this.executeSync(docId, {});
+                results.push(result);
+                onDoc?.({ phase: "done", index, total: docIds.length, docId, result });
+            }
+            return this.batchSummary(docIds, results, startedMs);
+        } finally {
+            this.batchActive = false;
+        }
+    }
+
+    private batchSummary(docIds: string[], results: SyncResult[], startedMs: number): BatchSummary {
+        return {
+            docIds,
+            results,
+            // "ok" counts real submissions; skips have their own counter.
+            ok: results.filter((item) => item.ok && !item.partial && item.action !== "skipped").length,
+            partial: results.filter((item) => item.ok && item.partial).length,
+            failed: results.filter((item) => !item.ok).length,
+            skipped: results.filter((item) => item.action === "skipped").length,
+            elapsedMs: Date.now() - startedMs,
+        };
+    }
+
     /* ---------------- helpers ---------------- */
 
     private placeholder = (kind: keyof typeof UNSUPPORTED_PLACEHOLDER_KEY): string =>
@@ -421,6 +703,30 @@ export class SyncEngine {
     private progress(stage: string, done: number, total: number): void {
         this.deps.store.patch({ progress: { label: stage, done, total } });
         this.deps.onProgress?.(stage, done, total);
+    }
+
+    /** Persist the last-run record; a storage failure degrades to a warning (sync succeeded). */
+    private async persistLastRun(docId: string, record: LastRunRecord): Promise<void> {
+        try {
+            await this.deps.settings.saveLastRun(record);
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            this.deps.logger.warn(`saveLastRun(${docId}) failed: ${message}`);
+        }
+    }
+
+    /** After a retry, refresh the persisted record's failure bookkeeping (§13 ⑥). */
+    private async persistRetryOutcome(docId: string, images: { failed: Array<{ ref: string; assetPath?: string }> }): Promise<void> {
+        const record = await this.deps.settings.loadLastRun(docId);
+        if (!record || record.docId !== docId) {
+            return;
+        }
+        await this.persistLastRun(docId, {
+            ...record,
+            imageFailed: images.failed.length,
+            failedRefs: images.failed.map((item) => ({ ref: item.ref, assetPath: item.assetPath })),
+            at: new Date().toISOString(),
+        });
     }
 
     private composeTitle(settings: SyncSettings, base: string): string {

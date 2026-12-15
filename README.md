@@ -21,6 +21,10 @@ back into your SiYuan workspace.
 | Sandboxing | Default mode is **draft only**. Public publishing requires an explicit switch *and* a second confirmation on every sync |
 | Degradation | SiYuan-only syntax (block refs, IAL, super blocks, database blocks, widgets…) is degraded to readable text with counters surfaced in the result panel |
 | Reverse import (P2) | Paste a `https://juejin.cn/post/<id>` link, preview it, pick a target notebook and import the body **plus images** as a local note |
+| Batch sync (0.2.0) | Pick documents from a notebook in the dock panel and sync them in one sequential run; per-doc results and totals are summarized |
+| Image cache (0.2.0) | Uploaded images are remembered by content hash (`sha256 → CDN URL`, LRU 500), so re-syncing unchanged images costs zero uploads; failed-image retry also survives a SiYuan restart |
+| Repeat-sync skip (0.2.0) | When content and metadata are unchanged since the last run, the sync short-circuits before any network request |
+| Update published article — experimental (0.2.0) | Opt-in setting + per-run confirmation; see [docs/LIVE-CHECK.md](docs/LIVE-CHECK.md) before trusting it |
 | i18n | Chinese and English UI (`zh_CN`, `en_US`) |
 
 ## Requirements

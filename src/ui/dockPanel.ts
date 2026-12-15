@@ -60,6 +60,8 @@ export interface DockPanelDeps {
     /** FR-03 / `enableReverseImport`: when `false` the import tab is hidden. */
     isImportEnabled: () => boolean;
     onSync: () => void;
+    /** §13 ⑤: open the batch sync dialog from the dock. */
+    onBatch: () => void;
     onRefresh: () => void;
     onOpenSettings: () => void;
 }
@@ -313,6 +315,7 @@ export class DockPanel {
         primary.disabled = state.busy || !hasDoc;
 
         const secondary = el("div", { class: "jjs-actions" }, [
+            ghostButton(this.t("plugin.batch.entry"), () => this.deps.onBatch(), { disabled: state.busy }),
             ghostButton(this.t("sync.dock.refresh"), () => this.deps.onRefresh(), { disabled: state.busy }),
             ghostButton(this.t("sync.dock.settings"), () => this.deps.onOpenSettings()),
         ]);

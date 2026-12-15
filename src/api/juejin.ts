@@ -241,6 +241,8 @@ export class JuejinClient implements JuejinApi {
      *
      * @param options.name Probe / log name, e.g. `draft.create`.
      * @param options.allowAnonymous Skip the credential requirement (used by probes).
+     * @param options.kind Traffic class; defaults to the method (`GET → read`, `POST → write`),
+     *                     query-style POSTs opt into `"read"` explicitly (§13 ③).
      */
     private async callEnvelope<T>(options: {
         name: string;
@@ -249,6 +251,7 @@ export class JuejinClient implements JuejinApi {
         body?: unknown;
         allowAnonymous?: boolean;
         timeoutMs?: number;
+        kind?: "read" | "write";
     }): Promise<JuejinEnvelope<T>> {
         const cookie = await this.cookieHeader();
         if (!cookie && !options.allowAnonymous) {
@@ -256,6 +259,7 @@ export class JuejinClient implements JuejinApi {
         }
         const headers = this.baseHeaders(cookie);
         const endpoint = shortEndpoint(options.url);
+        const kind = options.kind ?? (options.method === "GET" ? "read" : "write");
 
         let parsed: JuejinEnvelope<T>;
         let httpStatus = 0;
@@ -263,8 +267,8 @@ export class JuejinClient implements JuejinApi {
         try {
             const response =
                 options.method === "GET"
-                    ? await this.proxy.getJson(options.url, headers, options.timeoutMs)
-                    : await this.proxy.postJson(options.url, options.body ?? {}, headers, options.timeoutMs);
+                    ? await this.proxy.getJson(options.url, headers, options.timeoutMs, kind)
+                    : await this.proxy.postJson(options.url, options.body ?? {}, headers, options.timeoutMs, kind);
             httpStatus = response.status;
             elapsedMs = response.elapsedMs;
             parsed = parseEnvelope<T>(response.body);
@@ -291,6 +295,7 @@ export class JuejinClient implements JuejinApi {
         body?: unknown;
         allowAnonymous?: boolean;
         timeoutMs?: number;
+        kind?: "read" | "write";
     }): Promise<T> {
         const envelope = await this.callEnvelope<T>(options);
         return envelope.data as T;
@@ -367,6 +372,7 @@ export class JuejinClient implements JuejinApi {
             method: "POST",
             url: ENDPOINTS.tagList,
             body: { cursor: "0", limit: 10, key_word: "" },
+            kind: "read",
         });
         return toTags(envelope.data ?? []);
     }
@@ -387,6 +393,7 @@ export class JuejinClient implements JuejinApi {
             method: "POST",
             url: ENDPOINTS.recommendFeed,
             body: { id_type: 2, client_type: 2608, cursor: "0", limit: 20, sort_type: 200 },
+            kind: "read",
         });
         const rows: TagRow[] = [];
         (envelope.data ?? []).forEach((item) => {
@@ -423,6 +430,7 @@ export class JuejinClient implements JuejinApi {
             url: ENDPOINTS.postPage(articleId),
             method: "GET",
             headers: { Accept: "text/html,application/xhtml+xml" },
+            kind: "read",
         });
         const rows: TagRow[] = [];
         const seen = new Set<string>();
@@ -457,6 +465,7 @@ export class JuejinClient implements JuejinApi {
             method: "POST",
             url: ENDPOINTS.tagList,
             body: { cursor: "0", limit, key_word: trimmed },
+            kind: "read",
         });
         return toTags(envelope.data ?? []);
     }
@@ -538,6 +547,42 @@ export class JuejinClient implements JuejinApi {
     }
 
     /**
+     * FR-14① (experimental): update an already-published article in place.
+     *
+     * 【待验证】 The contract mirrors what the web editor does after publishing — the *same*
+     * `article_draft/update` route, addressed by the **article id** instead of the draft id.
+     * The `id` vs `draft_id` field spelling is unverified, so the same single fallback as
+     * {@link updateDraft} applies (parameter rejection only; auth/network errors surface
+     * immediately). A rejection here leaves the online article untouched, which is what makes
+     * the experiment safe to ship behind an off-by-default setting.
+     */
+    async updatePublishedArticle(articleId: string, input: DraftInput): Promise<JuejinArticleRef> {
+        const base = this.draftBody(input);
+        const attempt = async (field: "id" | "draft_id", label: string): Promise<JuejinArticleRef> => {
+            const envelope = await this.callEnvelope<{ id?: string | number; draft_id?: string | number; article_id?: string | number }>({
+                name: label,
+                method: "POST",
+                url: ENDPOINTS.draftUpdate,
+                body: { ...base, [field]: articleId },
+            });
+            const resolved = String(envelope.data?.article_id ?? envelope.data?.id ?? envelope.data?.draft_id ?? articleId);
+            return { articleId: resolved, draftId: "" };
+        };
+
+        try {
+            const ref = await attempt("id", "article.update(published)");
+            return { articleId: ref.articleId, draftId: "" };
+        } catch (error) {
+            if (!(error instanceof SyncError) || error.kind !== ErrorKind.PARAM_INVALID) {
+                throw error;
+            }
+            this.logger.warn("article.update(published) rejected `id`, retrying with `draft_id`");
+            const ref = await attempt("draft_id", "article.update(published, draft_id)");
+            return { articleId: ref.articleId, draftId: "" };
+        }
+    }
+
+    /**
      * Read one draft.
      *
      * Live shape (verified 2026-11-26): `data = { draft_id, article_draft:{...}, category, tags,
@@ -555,6 +600,7 @@ export class JuejinClient implements JuejinApi {
             method: "POST",
             url: ENDPOINTS.draftDetail,
             body: { draft_id: draftId },
+            kind: "read",
         });
         const draft = data?.article_draft ?? data?.draft ?? data;
         return {
@@ -606,6 +652,7 @@ export class JuejinClient implements JuejinApi {
             method: "POST",
             url: ENDPOINTS.articleDetail,
             body: { article_id: articleId },
+            kind: "read",
         });
         const info = data?.article_info ?? data;
         return {
@@ -656,7 +703,9 @@ export class JuejinClient implements JuejinApi {
         };
         const endpoint = shortEndpoint(ENDPOINTS.imagex);
         try {
-            const response = await this.proxy.getJson(url, headers);
+            // Apply/Commit are server-side mutations that merely travel as signed GETs —
+            // they must stay on the write lane (§13 ③) and never get the read retry.
+            const response = await this.proxy.getJson(url, headers, undefined, "write");
             this.logger.info(`${name} -> http=${response.status} elapsed=${response.elapsedMs}ms`);
             return JSON.parse(response.body);
         } catch (error) {

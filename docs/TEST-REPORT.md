@@ -604,3 +604,45 @@ docs/TEST-REPORT.md           (追加本节)
 `src/` 未被修改：`find src -newermt "22:22"` 为空，最新 mtime 22:20:43（工程师最后一次写入），本轮验证自 22:24 开始。`src/` 仍为 27 个文件（24 个 `.ts`）/ 7 784 行 `.ts`。
 
 **我没有修改 `tests/knownDeviations.test.ts` 的任何一条断言**——那是被审查对象，改动会使审查失去意义。
+
+---
+
+## R3 · 0.2.0 优化轮验证（2026-12-15 23:20）
+
+范围：审查报告的 12 项优化（①a ①b ② ③ ④ ⑤ ⑥ ⑦ ⑧ ⑨ ⑩ ⑪）全部实现后的验收。
+与前两轮不同，本轮**先实现后验证**，验证目标是「新行为有测试钉住、旧行为不回退」。
+
+### R3-1 · 基线
+
+```
+npx tsc --noEmit                → 0 错误
+npx vitest run                  → 24 文件 / 500 用例 全绿（v0.1.1 为 23 文件 / 465 例）
+```
+
+新增测试文件 `tests/optimizations.test.ts`（11 例，全绿）。
+
+### R3-2 · 逐项证据（optimizations.test.ts 中的用例）
+
+| 项 | 用例 | 关键断言 |
+| --- | --- | --- |
+| ①a | brief-change→updated / failed-image→resubmit | 内容变 → updateDraft；上次有失败图 → 不短路，重新提交 |
+| ①b | cache-second-run | 第二次同步 0 次上传，putEntries=1，reusedHashes 命中 |
+| ④ | 三个用例 | 默认 blocked；只开设置 → confirmRequired 不发请求；设置+确认 → updatePublishedArticle 收到 articleId，createDraft 从未调用 |
+| ⑤ | batch / publish-mode / racing | 3 篇串行 createDraft×3、事件顺序正确；publish 模式全部 blocked；批进行中单篇 sync 被 busy 拦截 |
+| ⑥ | retry-restart / published-fallback | 重启后只补传失败那张（uploadImage 恰 1 次），成功那张从缓存还原 URL；published 记录恢复被拒（回落全量同步，仍受 ④ 门禁） |
+
+②③⑩ 的行为级断言在 `tests/syncEngine.test.ts`（字节只读一次）、`tests/errors.test.ts`
+（读链 250ms + 传输失败重试一次、写链 1s 且绝不重试）中。⑦ 为 CI 工作流本身（push 即验）。
+
+### R3-3 · 本轮发现并修复的实现缺陷
+
+1. **syncBatch 竞态**：`batchActive` 原在首个 `await` 之后才置位，批内第一篇的 executeSync
+   会与竞态单篇 sync 交错。已改为同步置位（try 之前）+ finally 复位。
+2. **测试侧**：图片路径含空格会导致引用被清洗规则丢弃（真实行为），fixtures 改用
+   slug 化路径；`confirmedUpdatePublished` 是 SyncOverrides 字段而非第三参数。
+
+### R3-4 · 未验证项（诚实声明）
+
+④⑤ 的掘金接口拼写仍是 §12 的**推断契约**（updatePublishedArticle、批量场景下的
+draft_list 稳定性），离线测试无法证真。放行条件见 `docs/LIVE-CHECK.md`（U2 + V7）。
+在真实环境打勾之前，④ 保持「实验性」文案与折叠分组不变。
