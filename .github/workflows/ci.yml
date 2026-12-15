@@ -20,20 +20,24 @@ jobs:
       - name: Install
         run: npm ci
 
-      # The three gates the PRD's D-gates rely on: types, the offline vitest suite (no
-      # network, no SiYuan, no Juejin account), and the production bundle build.
+      # The three gates the PRD's D-gates rely on. Order matters: the vitest suite includes
+      # a packaging test (tests/hardConstraints.test.ts "ships the compiled i18n files into
+      # dist") that asserts build output exists, so Build must precede Test.
       - name: Typecheck
         run: npm run check
+
+      - name: Build
+        run: npm run build
 
       - name: Test
         run: npm test
 
-      - name: Build
-        run: npm run build
+      - name: Package
+        run: cd dist && rm -f ../package.zip && zip -r ../package.zip . -x '*.DS_Store'
 
       - name: Upload package artifact
         uses: actions/upload-artifact@v4
         with:
           name: siyuan-juejin-sync-package
-          path: dist/package.zip
+          path: package.zip
           if-no-files-found: error

@@ -26,12 +26,15 @@ jobs:
       - name: Verify (types + tests) and build package
         run: npm run build:package
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
-          gh release create "$TAG" package.zip \
-            --title "$TAG" \
-            --notes "见 [docs/LIVE-CHECK.md](docs/LIVE-CHECK.md) 与 [docs/TEST-REPORT.md](docs/TEST-REPORT.md)。Marketplace 包：package.zip（解压到 SiYuan plugins 目录即可）。" \
-            --verify-tag
+          NOTES="见 [docs/LIVE-CHECK.md](../../blob/main/docs/LIVE-CHECK.md) 与 [docs/TEST-REPORT.md](../../blob/main/docs/TEST-REPORT.md)。Marketplace 包：package.zip（解压到 SiYuan plugins 目录即可）。"
+          # Idempotent: a rerun (or a release created ahead of the workflow) must not fail the job.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" package.zip --clobber
+          else
+            gh release create "$TAG" package.zip --title "$TAG" --notes "$NOTES" --verify-tag
+          fi
